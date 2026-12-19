@@ -1,0 +1,307 @@
+//! 纯 Markdown 技能目录、内置 `testx-business-workflow` 种子与安全 ZIP 上传解析（零脚本执行）。
+
+use chrono::Utc;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Cursor, Read};
+use std::sync::Arc;
+use zip::ZipArchive;
+
+use crate::domain::SkillRecord;
+use crate::store::AiStore;
+
+const MAX_ZIP_BYTES: usize = 5 * 1024 * 1024;
+const MAX_SKILL_FILES: usize = 32;
+const MAX_SINGLE_MD_BYTES: usize = 256 * 1024;
+
+pub async fn ensure_builtin_skills(store: &Arc<dyn AiStore>) {
+    let existing = store.list_global_skills().await.unwrap_or_default();
+    let prev = existing
+        .iter()
+        .find(|s| s.slug == "testx-business-workflow");
+    if let Some(s) = prev {
+        if !s.is_builtin {
+            return;
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "references/machine-diagnostics.md".to_string(),
+        BUILTIN_REF_MACHINE_DIAG.to_string(),
+    );
+    files.insert(
+        "references/execution-and-triage.md".to_string(),
+        BUILTIN_REF_EXECUTION.to_string(),
+    );
+    files.insert(
+        "references/analytics-and-approvals.md".to_string(),
+        BUILTIN_REF_ANALYTICS.to_string(),
+    );
+
+    let rec = SkillRecord {
+        id: prev
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "builtin-testx-business-workflow".to_string()),
+        user_id: None,
+        slug: "testx-business-workflow".to_string(),
+        name: "TestX 业务流程与机器排障导航".to_string(),
+        description: "TestX NG 自动化测试平台核心业务规范：能力发现三步法、同构批量/异构组合单卡治理、测试机只读诊断与高危写入/Shell审批、超融合算力口径、失败归因闭环与多维语义分析。".to_string(),
+        content: BUILTIN_SKILL_MD.to_string(),
+        files,
+        is_builtin: true,
+        is_enabled: prev.map(|s| s.is_enabled).unwrap_or(true),
+        scope: "global".to_string(),
+        created_at: prev.map(|s| s.created_at).unwrap_or_else(Utc::now),
+        updated_at: Utc::now(),
+    };
+    let _ = store.upsert_global_skill(rec).await;
+}
+
+/// 列出某用户当前可见且启用的有效技能列表（合并全局技能 + 个人技能，并扣除用户关闭项）。
+pub async fn resolve_active_skills(
+    store: &Arc<dyn AiStore>,
+    user_id: &str,
+    allow_user_skills: bool,
+) -> Vec<SkillRecord> {
+    let prefs = store.get_user_prefs(user_id).await.unwrap_or_default();
+    let disabled: HashSet<&str> = prefs.disabled_skill_ids.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for s in store.list_global_skills().await.unwrap_or_default() {
+        if s.is_enabled && !disabled.contains(s.id.as_str()) {
+            out.push(s);
+        }
+    }
+    if allow_user_skills {
+        for s in store.list_user_skills(user_id).await.unwrap_or_default() {
+            if s.is_enabled && !disabled.contains(s.id.as_str()) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// 为 System Prompt 生成 Level 1 轻量技能目录（仅注入名称与简介，正文按需经 `load_skill` 读取）。
+pub fn render_skills_index(skills: &[SkillRecord]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut buf = String::from(
+        "\n## 可用技能目录（按需调用 `load_skill` 加载全文或参考文档）\n\
+         规则：当用户在消息中显式使用 `/<slug>` 触发指令（例如 `/testx-business-workflow`），或当前问题明显匹配某个技能时，必须先调用 `load_skill` 加载对应技能规范后再继续执行。\n",
+    );
+    for s in skills {
+        buf.push_str(&format!(
+            "- `{}` ({}): {}\n",
+            s.slug,
+            s.name,
+            s.description.trim()
+        ));
+    }
+    buf
+}
+
+/// 解析用户上传的纯 Markdown 技能压缩包（仅提取 `.md`/`.txt` 文档，自动拦截可执行脚本与路径穿越）。
+pub fn parse_skill_zip(bytes: &[u8]) -> Result<(String, String, String, String, BTreeMap<String, String>), String> {
+    if bytes.is_empty() || bytes.len() > MAX_ZIP_BYTES {
+        return Err(format!("技能压缩包大小需在 1B..={MAX_ZIP_BYTES}B 之间"));
+    }
+    let reader = Cursor::new(bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("无效的 ZIP 压缩包: {e}"))?;
+    if archive.len() > MAX_SKILL_FILES * 2 {
+        return Err(format!("压缩包内文件过多（最多 {MAX_SKILL_FILES} 个文档）"));
+    }
+
+    let mut raw_docs: BTreeMap<String, String> = BTreeMap::new();
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(|e| format!("读取压缩项失败: {e}"))?;
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name().replace('\\', "/");
+        if name.starts_with('/') || name.contains("..") || name.contains("__MACOSX/") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".md") || lower.ends_with(".txt")) {
+            continue;
+        }
+        if raw_docs.len() >= MAX_SKILL_FILES {
+            break;
+        }
+        let mut content = String::new();
+        let mut limited = (&mut file).take((MAX_SINGLE_MD_BYTES + 1) as u64);
+        limited
+            .read_to_string(&mut content)
+            .map_err(|_| format!("文件 `{name}` 不是合法 UTF-8 文本"))?;
+        if content.len() > MAX_SINGLE_MD_BYTES {
+            return Err(format!("文档 `{name}` 超过单文件 256KiB 限制"));
+        }
+        raw_docs.insert(name, content);
+    }
+
+    // 剥离共同的顶层根目录（例如 `my-skill/SKILL.md` -> `SKILL.md`）
+    let strip_prefix = {
+        let first_segments: HashSet<&str> = raw_docs
+            .keys()
+            .filter_map(|k| k.split_once('/').map(|(p, _)| p))
+            .collect();
+        if first_segments.len() == 1 && raw_docs.keys().all(|k| k.contains('/')) {
+            first_segments.into_iter().next().map(|s| format!("{s}/"))
+        } else {
+            None
+        }
+    };
+
+    let mut docs: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in raw_docs {
+        let norm = match &strip_prefix {
+            Some(pref) => k.strip_prefix(pref).unwrap_or(&k).to_string(),
+            None => k,
+        };
+        docs.insert(norm, v);
+    }
+
+    let skill_key = docs
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("SKILL.md"))
+        .cloned()
+        .ok_or_else(|| "技能包根目录下缺少 `SKILL.md`".to_string())?;
+    let skill_md = docs.remove(&skill_key).unwrap_or_default();
+    let (fm_name, fm_desc, body) = parse_frontmatter(&skill_md);
+    let slug = sanitize_slug(if !fm_name.is_empty() {
+        &fm_name
+    } else {
+        "custom-skill"
+    });
+    let name = if fm_name.is_empty() {
+        slug.clone()
+    } else {
+        fm_name
+    };
+    let desc = if fm_desc.is_empty() {
+        body.lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("自定义 Markdown 技能")
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(160)
+            .collect()
+    } else {
+        fm_desc
+    };
+
+    Ok((slug, name, desc, body, docs))
+}
+
+fn parse_frontmatter(md: &str) -> (String, String, String) {
+    let trimmed = md.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) {
+        if let Some(end) = rest.find("\n---") {
+            let fm = &rest[..end];
+            let body = rest[end + 4..].trim_start_matches(['\r', '\n']).to_string();
+            let mut name = String::new();
+            let mut desc = String::new();
+            for line in fm.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().trim_matches(['"', '\'']).to_string();
+                    if key == "name" {
+                        name = val;
+                    } else if key == "description" {
+                        desc = val;
+                    }
+                }
+            }
+            return (name, desc, body);
+        }
+    }
+    (String::new(), String::new(), trimmed.to_string())
+}
+
+pub fn sanitize_slug(raw: &str) -> String {
+    let s: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("skill-{}", &uuid::Uuid::new_v4().to_string()[..8])
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+const BUILTIN_SKILL_MD: &str = r#"# TestX NG 业务流程与排障导航
+
+本技能为 Level 2 导航入口。处理具体排查或统计前，可按需调用 `load_skill` 加载对应 `references/*.md`：
+
+| 场景 | 加载指令 |
+|---|---|
+| 测试机实时排障（目录浏览、读日志、截屏、修改配置、远程 Shell） | `load_skill(slug="testx-business-workflow", file="references/machine-diagnostics.md")` |
+| 发起/重跑/取消任务、分布式调度排查、失败归因闭环 | `load_skill(slug="testx-business-workflow", file="references/execution-and-triage.md")` |
+| 语义统计分析报表与单卡/批量/组合审批规范 | `load_skill(slug="testx-business-workflow", file="references/analytics-and-approvals.md")` |
+
+## 全局铁律
+1. **先查后写**：执行任何业务动作前先用 `capability_search` → `capability_describe` → `capability_invoke`。
+2. **读写审批分级**：
+   - 只读诊断（`machine.file_list`、`machine.file_read`、`machine.screenshot`、`execution.*`、`analytics.*`）免审批直接执行；
+   - 任何写入与 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、`execution.create` 等）调用 `capability_invoke` 后仅生成**审批卡片**，在用户点击确认前严禁声称已完成。
+3. **高频状态口径**：
+   - `tasks.status = 'completed'` 仅代表执行结束，不等于全部通过，必须核对 `failed_cases` / `error_cases`；
+   - 超融合托管测试机 `hci_power_state = 'stopped'` 且 `agent_status = 'offline'` 属于正常按需休眠态，并非故障；
+   - 收到 `<testx-page-context>` 时直接沿用上下文中的实体 ID（`task_id`/`machine_code`/`project_id`）展开排查，无需反问。
+"#;
+
+const BUILTIN_REF_MACHINE_DIAG: &str = r#"# 测试机远程排障手册（PZAgent 直连能力）
+
+## 推荐排障顺序（只读优先 → 最小写入）
+1. 先调用 `machine.get` 确认目标测试机 `agent_status == 'online'` 及 `execution_status`（若为 `busy`，写操作和命令执行会触发忙碌提醒）。
+2. **定位文件**：调用 `machine.file_list` 查看工作区或指定路径；
+3. **读日志/配置**：调用 `machine.file_read`（大日志文件优先传 `tail_lines=200` 或分页 `offset_line`/`limit_lines`，避免一次拉取过大文本）；
+4. **界面现场排查**：桌面 UI 卡死或疑似弹窗阻塞时，直接调用 `machine.screenshot` 采集当前屏幕截图并结合视觉分析；
+5. **修复与验证**：
+   - 局部改配置优先用 `machine.file_edit`（系统会自动先跑 `dry_run` 生成差异 Diff 展现在审批卡片上）；
+   - 新建/整文件覆盖用 `machine.file_write`；
+   - 检查进程、网络或执行诊断命令用 `machine.exec`（优先使用只读命令如 `tasklist`/`ps`/`netstat`，审批卡片经用户确认后执行）。
+"#;
+
+const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
+
+1. 排查失败任务时按以下顺序取证：
+   - `execution.get(task_id)` 查看总体状态、失败数、机器分配和报告链接；
+   - `execution.cases(task_id, status="failed")` 查看失败用例与报错摘要；
+   - `execution.logs(task_id, machine_code=...)` 查看最近执行日志；
+   - 必要时联动 `machine.file_read` / `machine.screenshot` 查看测试机现场。
+2. 归因结论明确后，可调用 `execution.failure_handle` 生成归因卡片，并在用户确认后按需发起 `execution.retry`（重跑失败用例）。
+"#;
+
+const BUILTIN_REF_ANALYTICS: &str = r#"# 语义分析与单卡批量/组合审批规范
+
+## 一、多维语义分析
+1. 查询统计报表前务必先调用 `analytics_meta` 获取合法的数据集（`tasks`、`task_cases`、`projects`、`machines`、`failure_analyses`、`templates`、`alerts`）、度量与维度名称，再调用 `analytics_query`。
+2. `analytics_query` 默认会在工作台渲染交互式 `DataViewCard`（折线图/柱状图/表格 + CSV 导出）。
+
+## 二、批量与组合操作单卡治理（严禁循环刷屏）
+当用户一次要求处理多个对象或组合执行多个动作时，严格遵循以下优先级（由高到低）：
+
+| 优先级 | 场景 | 正确做法 |
+|---|---|---|
+| 1 | 平台已有原生批量能力 | 优先直接调用原生批量命令 |
+| 2 | 同构批量（对多个对象重复执行同一个 `batchable=true` 写能力，如 `project.update`、`machine.update`、`execution.cancel`、`execution.retry`、`template.run`） | 一次调用 `capability_invoke`，传 `command_id` + `items`（最多 50 项）；所有对象共用的修改字段放 `values`（未修改字段自动保留各对象原值，不会相互覆盖），各对象独有覆写放各自 item 中，合并为 **1 张批量审批卡片** |
+| 3 | 异构组合（一次组合多个不同 `batchable=true` 写能力，且步骤间无前置新建 ID 依赖） | 一次调用 `capability_invoke`，只传 `steps: [{ command_id, values }, ...]`（最多 20 步，不要传 `command_id`、`values`、`items`），合并为 **1 张组合审批卡片** |
+| 4 | 例外（不可批量，仍单独调用） | 仅当目标能力在 `capability_describe` 中声明 `batchable=false`（如 `project.delete`、`machine.exec`、`machine.file_write`、`machine.file_edit`），或后一步依赖前一步新建返回的 ID 时，才单独调用 |
+
+补充：
+- 只读能力也支持 `items`（同构批量查多对象）与 `steps`（异构多步只读组合），免审批直接返回聚合结果。
+- `capability_invoke` 写操作在 `Request Review` 模式下只生成草稿卡片，确认前绝不声称已执行；若批量执行出现部分失败，用户可在卡片内点击「仅对失败项重新生成草稿」继续处理。
+"#;

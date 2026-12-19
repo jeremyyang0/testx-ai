@@ -1,0 +1,58 @@
+[package]
+name = "rpi-harness"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rpi-harness"
+description = "Session tree + JSONL persistence + compaction + AgentHarness loop, Rust port of pi harness layer"
+readme = "README.md"
+keywords = ["agent", "llm", "ai", "claude", "harness"]
+categories = ["api-bindings", "asynchronous", "artificial-intelligence"]
+
+[features]
+# Opt-in only: enables the durable crate's SQLite journal backend for explicit integrations.
+durable-sqlite = ["rpi-durable/sqlite"]
+
+[dependencies]
+rpi-telemetry = { workspace = true }
+rpi-ai = { workspace = true }
+rpi-agent = { workspace = true }
+rpi-tools = { workspace = true }
+rpi-durable = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+yaml_serde = { workspace = true }
+schemars = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+fs2 = { workspace = true }
+sha2 = "0.10.9"
+# Already used by reqwest/rustls; use its runtime-dispatched SHA-256 backend.
+ring = "0.17.14"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+rpi-telemetry = { workspace = true }
+rpi-ai = { workspace = true, features = ["providers"] }
+rpi-agent = { workspace = true }
+reqwest = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

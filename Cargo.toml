@@ -1,0 +1,110 @@
+[workspace]
+members = [
+    ".",
+    "third-party/rpi/crates/rpi-telemetry",
+    "third-party/rpi/crates/rpi-plugin-sdk",
+    "third-party/rpi/crates/rpi-ai",
+    "third-party/rpi/crates/rpi-agent",
+    "third-party/rpi/crates/rpi-tools",
+    "third-party/rpi/crates/rpi-durable",
+    "third-party/rpi/crates/rpi-harness",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/bigfish1913/pi-rust"
+homepage = "https://rpi.laofu.online/"
+version = "1.3.0"
+authors = ["BigFish <fuwei201473@gmail.com>"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "process", "sync", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+futures = "0.3"
+fs2 = "0.4"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
+yaml_serde = "=0.10.2"
+schemars = { version = "0.8", features = ["preserve_order"] }
+jsonschema = "0.18"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
+bytes = "1"
+eventsource-stream = "0.2"
+memchr = "2"
+thiserror = "1"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "v7"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.22"
+ciborium = "0.2"
+tempfile = "3"
+regex = "1"
+
+rpi-telemetry = { path = "third-party/rpi/crates/rpi-telemetry", version = "1.3.0" }
+rpi-plugin-sdk = { path = "third-party/rpi/crates/rpi-plugin-sdk", version = "1.3.0" }
+rpi-ai = { path = "third-party/rpi/crates/rpi-ai", version = "1.3.0" }
+rpi-agent = { path = "third-party/rpi/crates/rpi-agent", version = "1.3.0" }
+rpi-tools = { path = "third-party/rpi/crates/rpi-tools", version = "1.3.0" }
+rpi-durable = { path = "third-party/rpi/crates/rpi-durable", version = "1.3.0" }
+rpi-harness = { path = "third-party/rpi/crates/rpi-harness", version = "1.3.0" }
+
+[package]
+name = "testx-ai"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "TestX NG decoupled Rust AI Sidecar: Model Gateway, rpi-harness Agent Engine, PostgreSQL session tree, Streamable HTTP MCP, Markdown Skills & Attachments."
+
+[[bin]]
+name = "testx-ai"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+async-trait = { workspace = true }
+axum = { version = "0.8", features = ["macros", "multipart"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+eventsource-stream = { workspace = true }
+futures = { workspace = true }
+futures-util = "0.3"
+hex = "0.4"
+rand = "0.8"
+regex = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "multipart", "stream"] }
+rpi-agent = { workspace = true }
+rpi-ai = { workspace = true, features = ["providers"] }
+rpi-durable = { workspace = true }
+rpi-harness = { workspace = true }
+rpi-telemetry = { workspace = true }
+rpi-tools = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["chrono", "json", "postgres", "runtime-tokio", "tls-rustls", "uuid"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["limit", "trace"] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+uuid = { workspace = true }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

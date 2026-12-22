@@ -5,8 +5,8 @@ use chrono::Utc;
 use pgvector::Vector;
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
-use sqlx::{Executor, PgPool, Row};
-use std::collections::{HashMap, HashSet};
+use sqlx::{Executor, PgPool, Postgres, QueryBuilder, Row};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
 
 use crate::knowledge::domain::*;
@@ -57,6 +57,17 @@ pub trait KbStore: Send + Sync {
 
     // --- Documents ---
     async fn list_documents(&self, kb_id: &str) -> StoreResult<Vec<KbDocumentRecord>>;
+    async fn list_documents_page(
+        &self,
+        kb_id: &str,
+        query: &KbDocumentQuery,
+    ) -> StoreResult<KbDocumentPage>;
+    async fn summarize_document_folders(&self, kb_id: &str) -> StoreResult<KbFolderSummary>;
+    async fn list_document_ids(
+        &self,
+        kb_id: &str,
+        query: &KbDocumentQuery,
+    ) -> StoreResult<Vec<String>>;
     async fn get_document(&self, id: &str) -> StoreResult<KbDocumentRecord>;
     /// 读取文档元数据与 `parsed_markdown` 字符数（跳过 TOAST 大正文解压，秒开大文件预览）。
     async fn get_document_meta(&self, id: &str) -> StoreResult<(KbDocumentRecord, i64)>;
@@ -326,6 +337,188 @@ fn scan_revision(row: &PgRow) -> StoreResult<KbChunkRevision> {
 
 const CHUNK_SELECT_COLS: &str = "id, doc_id, kb_id, space_id, parent_id, chunk_kind, chunk_index, heading_path, page_no, char_start, char_end, content, search_text, asset_ids, token_count, is_enabled, embedding_dim, version, updated_by, created_at, updated_at";
 const DOC_META_SELECT_COLS: &str = "id, kb_id, file_name, relative_path, path_aliases, file_ext, mime_type, file_size, file_hash, storage_path, ''::text AS parsed_markdown, parse_status, parse_stage, error_message, summary, chunk_count, image_count, uploaded_by, uploaded_by_name, created_at, updated_at";
+
+const DOC_NORM_PATH_SQL: &str = r#"btrim(regexp_replace(replace(COALESCE(NULLIF(relative_path, ''), file_name), '\', '/'), '/+', '/', 'g'), '/')"#;
+const DOC_FOLDER_PATH_SQL: &str = r#"CASE WHEN strpos(btrim(regexp_replace(replace(COALESCE(NULLIF(relative_path, ''), file_name), '\', '/'), '/+', '/', 'g'), '/'), '/') > 0 THEN regexp_replace(btrim(regexp_replace(replace(COALESCE(NULLIF(relative_path, ''), file_name), '\', '/'), '/+', '/', 'g'), '/'), '/[^/]+$', '') ELSE '' END"#;
+
+pub fn is_active_parse_status(status: &str) -> bool {
+    matches!(status, "pending" | "processing" | "finalizing")
+}
+
+pub fn normalize_folder_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    replaced
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn doc_folder_path(relative_path: &str, file_name: &str) -> String {
+    let src = if relative_path.trim().is_empty() {
+        file_name
+    } else {
+        relative_path
+    };
+    let normalized = normalize_folder_path(src);
+    match normalized.rfind('/') {
+        Some(idx) => normalized[..idx].to_string(),
+        None => String::new(),
+    }
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn build_folder_summary_from_counts(
+    raw_counts: impl IntoIterator<Item = (String, usize, usize)>,
+) -> KbFolderSummary {
+    let mut root_count = 0usize;
+    let mut root_active_count = 0usize;
+    let mut kb_total = 0usize;
+    let mut active_count = 0usize;
+    // path -> (direct_count, file_count, active_count)
+    let mut map: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+
+    for (raw_path, direct, active) in raw_counts {
+        kb_total = kb_total.saturating_add(direct);
+        active_count = active_count.saturating_add(active);
+        let path = normalize_folder_path(&raw_path);
+        if path.is_empty() {
+            root_count = root_count.saturating_add(direct);
+            root_active_count = root_active_count.saturating_add(active);
+            continue;
+        }
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut cur = String::new();
+        for (i, seg) in parts.iter().enumerate() {
+            if i > 0 {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            let entry = map.entry(cur.clone()).or_insert((0, 0, 0));
+            if i + 1 == parts.len() {
+                entry.0 = entry.0.saturating_add(direct);
+            }
+            entry.1 = entry.1.saturating_add(direct);
+            entry.2 = entry.2.saturating_add(active);
+        }
+    }
+
+    let folders = map
+        .into_iter()
+        .map(|(path, (direct_count, file_count, active_count))| {
+            let (parent_path, name) = match path.rfind('/') {
+                Some(idx) => (path[..idx].to_string(), path[idx + 1..].to_string()),
+                None => (String::new(), path.clone()),
+            };
+            KbFolderNodeSummary {
+                path,
+                name,
+                parent_path,
+                direct_count,
+                file_count,
+                active_count,
+            }
+        })
+        .collect();
+
+    KbFolderSummary {
+        kb_total,
+        root_count,
+        root_active_count,
+        active_count,
+        folders,
+    }
+}
+
+fn push_doc_filter_clauses<'a>(
+    qb: &mut QueryBuilder<'a, Postgres>,
+    kb_id: &'a str,
+    query: &'a KbDocumentQuery,
+    normalized_folder: &'a Option<String>,
+    q_like: &'a Option<String>,
+    folder_prefix_like: &'a Option<String>,
+) {
+    qb.push(" WHERE kb_id = ").push_bind(kb_id);
+    if !query.status.trim().is_empty() {
+        qb.push(" AND parse_status = ")
+            .push_bind(query.status.trim());
+    }
+    if let Some(ref like) = q_like {
+        qb.push(" AND (file_name ILIKE ")
+            .push_bind(like.as_str())
+            .push(r#" ESCAPE '\' OR relative_path ILIKE "#)
+            .push_bind(like.as_str())
+            .push(r#" ESCAPE '\' OR parse_status ILIKE "#)
+            .push_bind(like.as_str())
+            .push(r#" ESCAPE '\')"#);
+    }
+    if let Some(ref folder) = normalized_folder {
+        if folder.is_empty() {
+            if !query.recursive {
+                qb.push(" AND ")
+                    .push(DOC_FOLDER_PATH_SQL)
+                    .push(" = ''");
+            }
+        } else if query.recursive {
+            let prefix = folder_prefix_like.as_deref().unwrap_or("");
+            qb.push(" AND (")
+                .push(DOC_FOLDER_PATH_SQL)
+                .push(" = ")
+                .push_bind(folder.as_str())
+                .push(" OR ")
+                .push(DOC_FOLDER_PATH_SQL)
+                .push(" LIKE ")
+                .push_bind(prefix)
+                .push(r#" ESCAPE '\')"#);
+        } else {
+            qb.push(" AND ")
+                .push(DOC_FOLDER_PATH_SQL)
+                .push(" = ")
+                .push_bind(folder.as_str());
+        }
+    }
+}
+
+fn doc_matches_query(doc: &KbDocumentRecord, query: &KbDocumentQuery, normalized_folder: &Option<String>, q_lower: &str) -> bool {
+    let status = query.status.trim();
+    if !status.is_empty() && doc.parse_status != status {
+        return false;
+    }
+    if !q_lower.is_empty() {
+        let hit = doc.file_name.to_lowercase().contains(q_lower)
+            || doc.relative_path.to_lowercase().contains(q_lower)
+            || doc.parse_status.to_lowercase().contains(q_lower);
+        if !hit {
+            return false;
+        }
+    }
+    if let Some(ref folder) = normalized_folder {
+        let df = doc_folder_path(&doc.relative_path, &doc.file_name);
+        if folder.is_empty() {
+            if !query.recursive && !df.is_empty() {
+                return false;
+            }
+        } else if query.recursive {
+            if df != *folder && !df.starts_with(&format!("{folder}/")) {
+                return false;
+            }
+        } else if df != *folder {
+            return false;
+        }
+    }
+    true
+}
 
 #[async_trait]
 impl KbStore for PostgresKbStore {
@@ -727,7 +920,7 @@ impl KbStore for PostgresKbStore {
 
     async fn list_documents(&self, kb_id: &str) -> StoreResult<Vec<KbDocumentRecord>> {
         let sql = format!(
-            "SELECT {DOC_META_SELECT_COLS} FROM ai.kb_documents WHERE kb_id = $1 ORDER BY relative_path ASC, created_at DESC"
+            "SELECT {DOC_META_SELECT_COLS} FROM ai.kb_documents WHERE kb_id = $1 ORDER BY relative_path ASC, created_at DESC, id ASC"
         );
         let rows = sqlx::query(&sql)
             .bind(kb_id)
@@ -735,6 +928,171 @@ impl KbStore for PostgresKbStore {
             .await
             .map_err(map_pg)?;
         rows.iter().map(scan_doc).collect()
+    }
+
+    async fn list_documents_page(
+        &self,
+        kb_id: &str,
+        query: &KbDocumentQuery,
+    ) -> StoreResult<KbDocumentPage> {
+        let meta_sql = format!(
+            r#"
+            SELECT
+                COUNT(*)::bigint AS kb_total,
+                COUNT(*) FILTER (WHERE parse_status IN ('pending', 'processing', 'finalizing'))::bigint AS active_count,
+                COALESCE(BOOL_OR(strpos({DOC_NORM_PATH_SQL}, '/') > 0), FALSE) AS has_folders
+            FROM ai.kb_documents
+            WHERE kb_id = $1
+            "#
+        );
+        let meta_row = sqlx::query(&meta_sql)
+            .bind(kb_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_pg)?;
+        let kb_total: i64 = meta_row.try_get("kb_total").unwrap_or(0);
+        let active_count: i64 = meta_row.try_get("active_count").unwrap_or(0);
+        let has_folders: bool = meta_row.try_get("has_folders").unwrap_or(false);
+
+        let normalized_folder = query.folder.as_deref().map(normalize_folder_path);
+        let q_trim = query.q.trim();
+        let q_like = if q_trim.is_empty() {
+            None
+        } else {
+            Some(format!("%{}%", escape_like_pattern(q_trim)))
+        };
+        let folder_prefix_like = normalized_folder
+            .as_deref()
+            .filter(|f| !f.is_empty() && query.recursive)
+            .map(|f| format!("{}/%", escape_like_pattern(f)));
+        let has_filter = !query.status.trim().is_empty()
+            || q_like.is_some()
+            || normalized_folder
+                .as_deref()
+                .is_some_and(|f| !f.is_empty() || !query.recursive);
+
+        let total: usize = if has_filter {
+            let mut count_qb: QueryBuilder<'_, Postgres> =
+                QueryBuilder::new("SELECT COUNT(*)::bigint AS cnt FROM ai.kb_documents");
+            push_doc_filter_clauses(
+                &mut count_qb,
+                kb_id,
+                query,
+                &normalized_folder,
+                &q_like,
+                &folder_prefix_like,
+            );
+            let row = count_qb
+                .build()
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_pg)?;
+            row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as usize
+        } else {
+            kb_total.max(0) as usize
+        };
+
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query.page_size.unwrap_or(100).clamp(1, 200);
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
+
+        let mut list_qb: QueryBuilder<'_, Postgres> =
+            QueryBuilder::new(format!("SELECT {DOC_META_SELECT_COLS} FROM ai.kb_documents"));
+        push_doc_filter_clauses(
+            &mut list_qb,
+            kb_id,
+            query,
+            &normalized_folder,
+            &q_like,
+            &folder_prefix_like,
+        );
+        list_qb
+            .push(" ORDER BY relative_path ASC, created_at DESC, id ASC LIMIT ")
+            .push_bind(page_size as i64)
+            .push(" OFFSET ")
+            .push_bind(offset as i64);
+        let rows = list_qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg)?;
+        let items: Vec<KbDocumentRecord> = rows.iter().map(scan_doc).collect::<StoreResult<_>>()?;
+        let has_more = offset.saturating_add(items.len()) < total;
+
+        Ok(KbDocumentPage {
+            items,
+            total,
+            kb_total: kb_total.max(0) as usize,
+            active_count: active_count.max(0) as usize,
+            has_folders,
+            page,
+            page_size,
+            has_more,
+        })
+    }
+
+    async fn summarize_document_folders(&self, kb_id: &str) -> StoreResult<KbFolderSummary> {
+        let sql = format!(
+            r#"
+            SELECT
+                CASE WHEN strpos(norm, '/') > 0 THEN regexp_replace(norm, '/[^/]+$', '') ELSE '' END AS folder_path,
+                COUNT(*)::bigint AS direct_count,
+                COUNT(*) FILTER (WHERE parse_status IN ('pending', 'processing', 'finalizing'))::bigint AS active_count
+            FROM (
+                SELECT {DOC_NORM_PATH_SQL} AS norm, parse_status
+                FROM ai.kb_documents
+                WHERE kb_id = $1
+            ) t
+            GROUP BY folder_path
+            ORDER BY folder_path ASC
+            "#
+        );
+        let rows = sqlx::query(&sql)
+            .bind(kb_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_pg)?;
+        let counts = rows.into_iter().map(|r| {
+            let path: String = r.try_get("folder_path").unwrap_or_default();
+            let direct: i64 = r.try_get("direct_count").unwrap_or(0);
+            let active: i64 = r.try_get("active_count").unwrap_or(0);
+            (path, direct.max(0) as usize, active.max(0) as usize)
+        });
+        Ok(build_folder_summary_from_counts(counts))
+    }
+
+    async fn list_document_ids(
+        &self,
+        kb_id: &str,
+        query: &KbDocumentQuery,
+    ) -> StoreResult<Vec<String>> {
+        let normalized_folder = query.folder.as_deref().map(normalize_folder_path);
+        let q_trim = query.q.trim();
+        let q_like = if q_trim.is_empty() {
+            None
+        } else {
+            Some(format!("%{}%", escape_like_pattern(q_trim)))
+        };
+        let folder_prefix_like = normalized_folder
+            .as_deref()
+            .filter(|f| !f.is_empty() && query.recursive)
+            .map(|f| format!("{}/%", escape_like_pattern(f)));
+        let mut qb: QueryBuilder<'_, Postgres> =
+            QueryBuilder::new("SELECT id FROM ai.kb_documents");
+        push_doc_filter_clauses(
+            &mut qb,
+            kb_id,
+            query,
+            &normalized_folder,
+            &q_like,
+            &folder_prefix_like,
+        );
+        qb.push(" ORDER BY relative_path ASC, created_at DESC, id ASC LIMIT 20001");
+        let rows = qb.build().fetch_all(&self.pool).await.map_err(map_pg)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("id").ok())
+            .collect())
     }
 
     async fn get_document(&self, id: &str) -> StoreResult<KbDocumentRecord> {
@@ -1818,8 +2176,94 @@ impl KbStore for MemoryKbStore {
             .filter(|d| d.kb_id == kb_id)
             .cloned()
             .collect();
-        list.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        list.sort_by(|a, b| {
+            a.relative_path
+                .cmp(&b.relative_path)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(list)
+    }
+
+    async fn list_documents_page(
+        &self,
+        kb_id: &str,
+        query: &KbDocumentQuery,
+    ) -> StoreResult<KbDocumentPage> {
+        let all = self.list_documents(kb_id).await?;
+        let kb_total = all.len();
+        let active_count = all
+            .iter()
+            .filter(|d| is_active_parse_status(&d.parse_status))
+            .count();
+        let has_folders = all
+            .iter()
+            .any(|d| !doc_folder_path(&d.relative_path, &d.file_name).is_empty());
+
+        let normalized_folder = query.folder.as_deref().map(normalize_folder_path);
+        let q_lower = query.q.trim().to_lowercase();
+        let filtered: Vec<KbDocumentRecord> = all
+            .into_iter()
+            .filter(|d| doc_matches_query(d, query, &normalized_folder, &q_lower))
+            .collect();
+        let total = filtered.len();
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query.page_size.unwrap_or(100).clamp(1, 200);
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
+        let items: Vec<KbDocumentRecord> = filtered
+            .into_iter()
+            .skip(offset)
+            .take(page_size)
+            .collect();
+        let has_more = offset.saturating_add(items.len()) < total;
+        Ok(KbDocumentPage {
+            items,
+            total,
+            kb_total,
+            active_count,
+            has_folders,
+            page,
+            page_size,
+            has_more,
+        })
+    }
+
+    async fn summarize_document_folders(&self, kb_id: &str) -> StoreResult<KbFolderSummary> {
+        let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for doc in self
+            .inner
+            .read()
+            .unwrap()
+            .documents
+            .values()
+            .filter(|d| d.kb_id == kb_id)
+        {
+            let fp = doc_folder_path(&doc.relative_path, &doc.file_name);
+            let entry = counts.entry(fp).or_insert((0, 0));
+            entry.0 += 1;
+            if is_active_parse_status(&doc.parse_status) {
+                entry.1 += 1;
+            }
+        }
+        Ok(build_folder_summary_from_counts(
+            counts.into_iter().map(|(p, (d, a))| (p, d, a)),
+        ))
+    }
+
+    async fn list_document_ids(
+        &self,
+        kb_id: &str,
+        query: &KbDocumentQuery,
+    ) -> StoreResult<Vec<String>> {
+        let all = self.list_documents(kb_id).await?;
+        let normalized_folder = query.folder.as_deref().map(normalize_folder_path);
+        let q_lower = query.q.trim().to_lowercase();
+        Ok(all
+            .into_iter()
+            .filter(|d| doc_matches_query(d, query, &normalized_folder, &q_lower))
+            .take(20001)
+            .map(|d| d.id)
+            .collect())
     }
 
     async fn get_document(&self, id: &str) -> StoreResult<KbDocumentRecord> {
@@ -2259,5 +2703,132 @@ impl KbStore for MemoryKbStore {
             .iter()
             .map(|(k, v)| (k.clone(), v.len() as i64))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_doc(id: &str, rel: &str, name: &str, status: &str) -> KbDocumentRecord {
+        let now = Utc::now();
+        KbDocumentRecord {
+            id: id.to_string(),
+            kb_id: "kb1".to_string(),
+            file_name: name.to_string(),
+            relative_path: rel.to_string(),
+            path_aliases: Vec::new(),
+            file_ext: "md".to_string(),
+            mime_type: "text/markdown".to_string(),
+            file_size: 12,
+            file_hash: id.to_string(),
+            storage_path: String::new(),
+            parsed_markdown: String::new(),
+            parse_status: status.to_string(),
+            parse_stage: String::new(),
+            error_message: String::new(),
+            summary: String::new(),
+            chunk_count: 1,
+            image_count: 0,
+            uploaded_by: "u1".to_string(),
+            uploaded_by_name: "u1".to_string(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_pagination_folder_summary_and_ids() {
+        let store = MemoryKbStore::new();
+        store.create_document(mk_doc("d1", "root.md", "root.md", "completed")).await.unwrap();
+        store.create_document(mk_doc("d2", "a/b/c1.md", "c1.md", "processing")).await.unwrap();
+        store.create_document(mk_doc("d3", "a/b/c2.md", "c2.md", "completed")).await.unwrap();
+        store.create_document(mk_doc("d4", "a/b/c3.md", "c3.md", "completed")).await.unwrap();
+        store.create_document(mk_doc("d5", r#"x\y\z.md"#, "z.md", "pending")).await.unwrap();
+
+        let summary = store.summarize_document_folders("kb1").await.unwrap();
+        assert_eq!(summary.kb_total, 5);
+        assert_eq!(summary.root_count, 1);
+        assert_eq!(summary.root_active_count, 0);
+        assert_eq!(summary.active_count, 2);
+        let a = summary.folders.iter().find(|f| f.path == "a").unwrap();
+        assert_eq!((a.direct_count, a.file_count, a.active_count), (0, 3, 1));
+        let ab = summary.folders.iter().find(|f| f.path == "a/b").unwrap();
+        assert_eq!((ab.direct_count, ab.file_count, ab.active_count), (3, 3, 1));
+        assert!(summary.folders.iter().any(|f| f.path == "x/y"));
+
+        let p1 = store
+            .list_documents_page(
+                "kb1",
+                &KbDocumentQuery {
+                    page: Some(1),
+                    page_size: Some(2),
+                    folder: Some("a/b".to_string()),
+                    recursive: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p1.total, 3);
+        assert_eq!(p1.kb_total, 5);
+        assert_eq!(p1.active_count, 2);
+        assert!(p1.has_folders);
+        assert!(p1.has_more);
+        assert_eq!(p1.items.len(), 2);
+
+        let p2 = store
+            .list_documents_page(
+                "kb1",
+                &KbDocumentQuery {
+                    page: Some(2),
+                    page_size: Some(2),
+                    folder: Some("a/b".to_string()),
+                    recursive: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!p2.has_more);
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].id, "d4");
+
+        let root_only = store
+            .list_documents_page(
+                "kb1",
+                &KbDocumentQuery {
+                    page: Some(1),
+                    page_size: Some(10),
+                    folder: Some(String::new()),
+                    recursive: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_only.total, 1);
+        assert_eq!(root_only.items[0].id, "d1");
+
+        let ids = store
+            .list_document_ids(
+                "kb1",
+                &KbDocumentQuery {
+                    folder: Some("a".to_string()),
+                    recursive: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["d2", "d3", "d4"]);
+    }
+
+    #[test]
+    fn escape_like_and_normalize_folder() {
+        assert_eq!(escape_like_pattern(r#"a%b_c\d"#), r#"a\%b\_c\\d"#);
+        assert_eq!(normalize_folder_path(r#"\a\\b/.././c/"#), "a/b/c");
+        assert_eq!(doc_folder_path("", "plain.txt"), "");
+        assert_eq!(doc_folder_path("dir\\sub/file.txt", "file.txt"), "dir/sub");
     }
 }

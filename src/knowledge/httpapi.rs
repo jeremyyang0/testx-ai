@@ -82,6 +82,14 @@ pub fn knowledge_routes() -> Router<AppState> {
             "/api/v1/knowledge/bases/{id}/documents",
             get(kb_list_documents).post(kb_upload_document),
         )
+        .route(
+            "/api/v1/knowledge/bases/{id}/documents/folders",
+            get(kb_list_document_folders),
+        )
+        .route(
+            "/api/v1/knowledge/bases/{id}/documents/ids",
+            get(kb_list_document_ids),
+        )
         .route("/api/v1/knowledge/documents/move", post(kb_move_documents))
         .route("/api/v1/knowledge/documents/stop", post(kb_stop_documents))
         .route(
@@ -454,17 +462,143 @@ async fn kb_update_base_members(
 
 // ---------------- Documents ----------------
 
+#[derive(Debug, Deserialize, Default)]
+struct ListDocumentsQuery {
+    #[serde(default)]
+    page: Option<usize>,
+    #[serde(default)]
+    page_size: Option<usize>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
 async fn kb_list_documents(
     State(state): State<AppState>,
     Extension(id): Extension<RequestIdentity>,
     Path(kb_id): Path<String>,
+    Query(q): Query<ListDocumentsQuery>,
 ) -> ApiResult<Json<Value>> {
+    let paginated = q.page.is_some()
+        || q.page_size.is_some()
+        || q.q.is_some()
+        || q.status.is_some()
+        || q.folder.is_some()
+        || q.recursive.is_some();
+    if paginated {
+        let res = state
+            .knowledge
+            .list_documents_page(
+                &id,
+                &kb_id,
+                KbDocumentQuery {
+                    page: q.page,
+                    page_size: q.page_size,
+                    q: q.q.unwrap_or_default(),
+                    status: q.status.unwrap_or_default(),
+                    folder: q.folder,
+                    recursive: q.recursive.unwrap_or(false),
+                },
+            )
+            .await
+            .map_err(map_kb_err)?;
+        return Ok(Json(json!({
+            "ok": true,
+            "items": res.items,
+            "total": res.total,
+            "kb_total": res.kb_total,
+            "active_count": res.active_count,
+            "has_folders": res.has_folders,
+            "page": res.page,
+            "page_size": res.page_size,
+            "has_more": res.has_more,
+        })));
+    }
     let items = state
         .knowledge
         .list_documents(&id, &kb_id)
         .await
         .map_err(map_kb_err)?;
-    Ok(Json(json!({ "ok": true, "items": items })))
+    let total = items.len();
+    let active_count = items
+        .iter()
+        .filter(|d| matches!(d.parse_status.as_str(), "pending" | "processing" | "finalizing"))
+        .count();
+    let has_folders = items
+        .iter()
+        .any(|d| d.relative_path.contains('/') || d.relative_path.contains('\\'));
+    Ok(Json(json!({
+        "ok": true,
+        "items": items,
+        "total": total,
+        "kb_total": total,
+        "active_count": active_count,
+        "has_folders": has_folders,
+        "page": 1,
+        "page_size": total,
+        "has_more": false,
+    })))
+}
+
+async fn kb_list_document_folders(
+    State(state): State<AppState>,
+    Extension(id): Extension<RequestIdentity>,
+    Path(kb_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let summary = state
+        .knowledge
+        .summarize_document_folders(&id, &kb_id)
+        .await
+        .map_err(map_kb_err)?;
+    Ok(Json(json!({
+        "ok": true,
+        "kb_total": summary.kb_total,
+        "root_count": summary.root_count,
+        "root_active_count": summary.root_active_count,
+        "active_count": summary.active_count,
+        "folders": summary.folders,
+    })))
+}
+
+async fn kb_list_document_ids(
+    State(state): State<AppState>,
+    Extension(id): Extension<RequestIdentity>,
+    Path(kb_id): Path<String>,
+    Query(q): Query<ListDocumentsQuery>,
+) -> ApiResult<Json<Value>> {
+    let ids = state
+        .knowledge
+        .list_document_ids(
+            &id,
+            &kb_id,
+            KbDocumentQuery {
+                q: q.q.unwrap_or_default(),
+                status: q.status.unwrap_or_default(),
+                folder: q.folder,
+                recursive: q.recursive.unwrap_or(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(map_kb_err)?;
+    let truncated = ids.len() > 20_000;
+    let ids = if truncated {
+        ids.into_iter().take(20_000).collect()
+    } else {
+        ids
+    };
+    let total = ids.len();
+    Ok(Json(json!({
+        "ok": true,
+        "ids": ids,
+        "total": total,
+        "truncated": truncated,
+    })))
 }
 
 async fn kb_upload_document(

@@ -615,6 +615,50 @@ pub struct KbSearchResponse {
     pub hits: Vec<KbEvidenceItem>,
 }
 
+/// 知识库文档分页与目录过滤参数。
+#[derive(Debug, Clone, Default)]
+pub struct KbDocumentQuery {
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+    pub q: String,
+    pub status: String,
+    /// `None` 表示不限目录（平铺）；`Some("")` 表示仅根目录；`Some("a/b")` 表示指定目录。
+    pub folder: Option<String>,
+    /// 与 `folder` 配合使用：`false` 仅返回该目录直接子文件，`true` 包含子孙目录。
+    pub recursive: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbDocumentPage {
+    pub items: Vec<KbDocumentRecord>,
+    pub total: usize,
+    pub kb_total: usize,
+    pub active_count: usize,
+    pub has_folders: bool,
+    pub page: usize,
+    pub page_size: usize,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbFolderNodeSummary {
+    pub path: String,
+    pub name: String,
+    pub parent_path: String,
+    pub direct_count: usize,
+    pub file_count: usize,
+    pub active_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KbFolderSummary {
+    pub kb_total: usize,
+    pub root_count: usize,
+    pub root_active_count: usize,
+    pub active_count: usize,
+    pub folders: Vec<KbFolderNodeSummary>,
+}
+
 /// 生成稳定证据句柄 ID（与 `[文件名](#evidence:REF)` 协议严格一致）。
 pub fn make_evidence_ref(doc_id: &str, chunk_index: i32) -> String {
     format!("kb:{doc_id}:{chunk_index}")

@@ -37,6 +37,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0004_kb_doc_path_aliases.sql",
         include_str!("../../migrations/0004_kb_doc_path_aliases.sql"),
     ),
+    (
+        "0005_kb_documents_pagination_idx.sql",
+        include_str!("../../migrations/0005_kb_documents_pagination_idx.sql"),
+    ),
 ];
 
 #[async_trait]

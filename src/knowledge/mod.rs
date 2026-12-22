@@ -972,6 +972,44 @@ impl KnowledgeService {
             .map_err(KbError::from_store)
     }
 
+    pub async fn list_documents_page(
+        &self,
+        id: &RequestIdentity,
+        kb_id: &str,
+        query: KbDocumentQuery,
+    ) -> KbResult<KbDocumentPage> {
+        self.require_kb_role(id, kb_id, KbRole::Viewer).await?;
+        self.store
+            .list_documents_page(kb_id, &query)
+            .await
+            .map_err(KbError::from_store)
+    }
+
+    pub async fn summarize_document_folders(
+        &self,
+        id: &RequestIdentity,
+        kb_id: &str,
+    ) -> KbResult<KbFolderSummary> {
+        self.require_kb_role(id, kb_id, KbRole::Viewer).await?;
+        self.store
+            .summarize_document_folders(kb_id)
+            .await
+            .map_err(KbError::from_store)
+    }
+
+    pub async fn list_document_ids(
+        &self,
+        id: &RequestIdentity,
+        kb_id: &str,
+        query: KbDocumentQuery,
+    ) -> KbResult<Vec<String>> {
+        self.require_kb_role(id, kb_id, KbRole::Viewer).await?;
+        self.store
+            .list_document_ids(kb_id, &query)
+            .await
+            .map_err(KbError::from_store)
+    }
+
     pub async fn get_document_detail(
         &self,
         id: &RequestIdentity,

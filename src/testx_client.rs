@@ -371,4 +371,22 @@ impl TestXCoreClient {
             .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
         Self::decode_response(resp).await
     }
+
+    pub async fn search_users(
+        &self,
+        auth: Option<&str>,
+        keyword: &str,
+    ) -> Result<Value, (u16, String)> {
+        let url = format!("{}/api/v1/auth/users/search", self.base_url);
+        let mut req = self.http.get(&url);
+        if !keyword.trim().is_empty() {
+            req = req.query(&[("keyword", keyword.trim().to_string())]);
+        }
+        let resp = self
+            .apply_headers(req, auth)
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        Self::decode_response(resp).await
+    }
 }

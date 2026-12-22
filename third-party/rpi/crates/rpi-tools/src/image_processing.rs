@@ -346,9 +346,20 @@ impl Default for ImageProcessingOptions {
 /// # }
 /// ```
 pub fn process_image(input: &[u8], options: ImageProcessingOptions) -> Result<Vec<u8>, String> {
-    // Load the image
-    let mut img =
-        image::load_from_memory(input).map_err(|e| format!("Failed to load image: {}", e))?;
+    use image::ImageDecoder;
+    // Load the image and apply EXIF orientation so re-encoded output never triggers downstream rotation
+    let reader = image::ImageReader::new(Cursor::new(input))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to inspect image: {}", e))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to decode image header: {}", e))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Failed to load image: {}", e))?;
+    img.apply_orientation(orientation);
 
     // Resize if needed
     if options.max_width.is_some() || options.max_height.is_some() {
@@ -359,6 +370,21 @@ pub fn process_image(input: &[u8], options: ImageProcessingOptions) -> Result<Ve
     let output_bytes = encode_image(&img, options.format)?;
 
     Ok(output_bytes)
+}
+
+/// 返回图片是否带有需要旋转的 EXIF 方向信息（用于判断是否可直接原样透传）。
+pub fn has_exif_orientation_transform(input: &[u8]) -> bool {
+    use image::ImageDecoder;
+    let Ok(reader) = image::ImageReader::new(Cursor::new(input)).with_guessed_format() else {
+        return false;
+    };
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return false;
+    };
+    decoder
+        .orientation()
+        .map(|o| o != image::metadata::Orientation::NoTransforms)
+        .unwrap_or(false)
 }
 
 /// Resize an image to fit within the given bounds while maintaining aspect ratio.
@@ -435,9 +461,24 @@ fn encode_image(img: &DynamicImage, format: Option<OutputFormat>) -> Result<Vec<
                 .map_err(|e| format!("Failed to encode PNG: {}", e))?;
         }
         Some(OutputFormat::Jpeg { quality }) => {
-            // For JPEG with quality, we need to use the encoder directly
+            // JPEG 不支持透明通道：若源图含 alpha，先合成到白底 RGB8，避免 Rgba8 编码失败或变黑
+            let rgb_img = if img.color().has_alpha() {
+                let mut rgb = img.to_rgb8();
+                let rgba = img.to_rgba8();
+                for (target, source) in rgb.pixels_mut().zip(rgba.pixels()) {
+                    let alpha = source[3] as u16;
+                    for channel in 0..3 {
+                        target[channel] =
+                            ((source[channel] as u16 * alpha + 255 * (255 - alpha)) / 255) as u8;
+                    }
+                }
+                DynamicImage::ImageRgb8(rgb)
+            } else {
+                DynamicImage::ImageRgb8(img.to_rgb8())
+            };
             let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
-            img.write_with_encoder(encoder)
+            rgb_img
+                .write_with_encoder(encoder)
                 .map_err(|e| format!("Failed to encode JPEG: {}", e))?;
         }
         Some(OutputFormat::WebP { quality }) => {

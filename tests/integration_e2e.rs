@@ -17,6 +17,9 @@ use zip::ZipWriter;
 use testx_ai::attachments::AttachmentService;
 use testx_ai::gateway::ModelGateway;
 use testx_ai::httpapi::{build_router, AppState};
+use testx_ai::knowledge::bm25::TantivyBm25Index;
+use testx_ai::knowledge::store::{KbStore, MemoryKbStore};
+use testx_ai::knowledge::KnowledgeService;
 use testx_ai::mcp_client::{validate_mcp_url, RemoteMcpClient};
 use testx_ai::skills::{ensure_builtin_skills, parse_skill_zip};
 use testx_ai::store::memory::MemoryAiStore;
@@ -217,6 +220,15 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
         String::new(),
     ));
     let core_client = TestXCoreClient::new(&mock_core);
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb"),
+        "test-secret",
+    ));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ai_addr = listener.local_addr().unwrap();
@@ -226,8 +238,9 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
     let orchestrator = Arc::new(WorkspaceOrchestrator::new(
         Arc::clone(&store),
         Arc::clone(&gateway),
-        core_client,
+        core_client.clone(),
         Arc::clone(&attachments),
+        Arc::clone(&knowledge),
         format!("{ai_base}/v1"),
         internal_token.clone(),
     ));
@@ -236,6 +249,8 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
         gateway,
         orchestrator,
         attachments,
+        knowledge,
+        core_client,
         mcp_client: RemoteMcpClient::new(),
         internal_token: internal_token.clone(),
         secret_key: "test-secret".to_string(),
@@ -564,6 +579,15 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
         String::new(),
     ));
     let core_client = TestXCoreClient::new(&mock_core);
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb2"),
+        "test-secret",
+    ));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ai_base = format!("http://{}", listener.local_addr().unwrap());
@@ -572,8 +596,9 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
     let orchestrator = Arc::new(WorkspaceOrchestrator::new(
         Arc::clone(&store),
         Arc::clone(&gateway),
-        core_client,
+        core_client.clone(),
         Arc::clone(&attachments),
+        Arc::clone(&knowledge),
         format!("{ai_base}/v1"),
         internal_token.clone(),
     ));
@@ -582,6 +607,8 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
         gateway,
         orchestrator,
         attachments,
+        knowledge,
+        core_client,
         mcp_client: RemoteMcpClient::new(),
         internal_token: internal_token.clone(),
         secret_key: "test-secret".to_string(),

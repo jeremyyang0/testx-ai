@@ -33,6 +33,8 @@ COPY --from=rust-builder /out_testx_ai /app/testx-ai
 
 ENV TESTX_AI_ADDR=:8091 \
     TESTX_AI_ATTACHMENT_DIR=/data/ai_attachments \
+    TESTX_AI_KB_DIR=/data/kb_files \
+    TESTX_AI_KB_INDEX_DIR=/data/kb_tantivy \
     TZ=Asia/Shanghai
 
 EXPOSE 8091

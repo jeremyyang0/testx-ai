@@ -8,6 +8,9 @@ use testx_ai::attachments::AttachmentService;
 use testx_ai::config::Config;
 use testx_ai::gateway::ModelGateway;
 use testx_ai::httpapi::{build_router, AppState};
+use testx_ai::knowledge::bm25::TantivyBm25Index;
+use testx_ai::knowledge::store::{KbStore, MemoryKbStore, PostgresKbStore};
+use testx_ai::knowledge::KnowledgeService;
 use testx_ai::mcp_client::RemoteMcpClient;
 use testx_ai::skills::ensure_builtin_skills;
 use testx_ai::store::memory::MemoryAiStore;
@@ -28,11 +31,12 @@ async fn main() {
         .init();
 
     let cfg = Config::load_from_env();
-    let store: Arc<dyn AiStore> = if !cfg.database_url.is_empty() {
+    let (store, kb_store): (Arc<dyn AiStore>, Arc<dyn KbStore>) = if !cfg.database_url.is_empty() {
         match PostgresAiStore::connect(&cfg.database_url).await {
             Ok(pg) => {
-                info!("已连接 PostgreSQL 并完成 ai schema 迁移");
-                Arc::new(pg)
+                info!("已连接 PostgreSQL 并完成 ai schema (含 pgvector 知识库表) 迁移");
+                let kb: Arc<dyn KbStore> = Arc::new(PostgresKbStore::new(pg.pool().clone()));
+                (Arc::new(pg), kb)
             }
             Err(err) => {
                 error!(error = %err, "初始化 PostgreSQL ai schema 失败");
@@ -41,12 +45,33 @@ async fn main() {
         }
     } else {
         info!("未配置 TESTX_AI_DATABASE_URL / TESTX_DATABASE_URL，使用内存仓储启动");
-        Arc::new(MemoryAiStore::new())
+        (Arc::new(MemoryAiStore::new()), Arc::new(MemoryKbStore::new()))
     };
 
     ensure_builtin_skills(&store).await;
 
     let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), &cfg.secret_key));
+    let bm25 = match TantivyBm25Index::open_or_create(&cfg.kb_index_dir) {
+        Ok(idx) => Arc::new(idx),
+        Err(err) => {
+            error!(dir = %cfg.kb_index_dir, error = %err, "初始化 Tantivy BM25 索引失败，回退内存索引");
+            Arc::new(TantivyBm25Index::open_in_ram().expect("open in-ram tantivy"))
+        }
+    };
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        &cfg.kb_dir,
+        &cfg.secret_key,
+    ));
+    {
+        let kb_bg = Arc::clone(&knowledge);
+        tokio::spawn(async move {
+            kb_bg.ensure_bm25_hydrated().await;
+        });
+    }
+
     let attachments = Arc::new(AttachmentService::new(
         Arc::clone(&store),
         &cfg.attachment_dir,
@@ -58,8 +83,9 @@ async fn main() {
     let orchestrator = Arc::new(WorkspaceOrchestrator::new(
         Arc::clone(&store),
         Arc::clone(&gateway),
-        core_client,
+        core_client.clone(),
         Arc::clone(&attachments),
+        Arc::clone(&knowledge),
         cfg.gateway_base_url.clone(),
         cfg.internal_token.clone(),
     ));
@@ -72,6 +98,8 @@ async fn main() {
         gateway,
         orchestrator,
         attachments,
+        knowledge,
+        core_client,
         mcp_client: RemoteMcpClient::new(),
         internal_token: cfg.internal_token.clone(),
         secret_key: cfg.secret_key.clone(),

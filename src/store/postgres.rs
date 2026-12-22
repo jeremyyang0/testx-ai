@@ -25,6 +25,10 @@ impl PostgresAiStore {
         Ok(store)
     }
 
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub async fn run_migrations(&self) -> anyhow::Result<()> {
         for (name, sql) in MIGRATIONS {
             self.pool

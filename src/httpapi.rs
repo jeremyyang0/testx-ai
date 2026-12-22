@@ -31,9 +31,11 @@ use crate::crypto::encrypt_secret;
 use crate::domain::*;
 use crate::gateway::presets::{build_call_preview, find_preset, provider_presets};
 use crate::gateway::{ModelGateway, ProbeDraftRequest, UsageAttribution};
+use crate::knowledge::KnowledgeService;
 use crate::mcp_client::{decode_headers, validate_mcp_url, RemoteMcpClient};
 use crate::skills::{parse_skill_zip, sanitize_slug};
 use crate::store::{AiStore, StoreError};
+use crate::testx_client::TestXCoreClient;
 use crate::workspace::{PromptRequest, WorkspaceOrchestrator};
 
 #[derive(Clone)]
@@ -42,6 +44,8 @@ pub struct AppState {
     pub gateway: Arc<ModelGateway>,
     pub orchestrator: Arc<WorkspaceOrchestrator>,
     pub attachments: Arc<AttachmentService>,
+    pub knowledge: Arc<KnowledgeService>,
+    pub core_client: TestXCoreClient,
     pub mcp_client: RemoteMcpClient,
     pub internal_token: String,
     pub secret_key: String,
@@ -129,6 +133,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/ai/workspace/sessions/{id}/compact", post(ws_session_compact))
         .route("/api/v1/ai/workspace/sessions/{id}/export", get(ws_session_export))
         .route(
+            "/api/v1/ai/workspace/sessions/{id}/entries/{entry_id}/images/{index}",
+            get(ws_session_entry_image),
+        )
+        .route(
             "/api/v1/ai/workspace/sessions/{id}/actions/{audit_id}",
             get(ws_action_get),
         )
@@ -178,7 +186,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(gateway_routes)
         .merge(admin_routes)
         .merge(workspace_routes)
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .merge(crate::knowledge::httpapi::knowledge_routes())
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             internal_auth_middleware,
@@ -1950,6 +1959,27 @@ async fn ws_upload_attachment(
         .await
         .map_err(|m| err_resp(StatusCode::BAD_REQUEST, m))?;
     Ok(Json(rec))
+}
+
+async fn ws_session_entry_image(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path((id, entry_id, index)): Path<(String, String, usize)>,
+) -> ApiResult<Response<Body>> {
+    let sess = load_owned_session(&state, &id, &ident).await?;
+    let (mime, bytes) = state
+        .orchestrator
+        .read_entry_image(&sess, &entry_id, index)
+        .await
+        .map_err(|m| err_resp(StatusCode::NOT_FOUND, m))?;
+    let ct = HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("image/png"));
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .body(Body::from(bytes))
+        .unwrap())
 }
 
 async fn ws_attachment_content(

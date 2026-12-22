@@ -37,6 +37,10 @@ pub async fn ensure_builtin_skills(store: &Arc<dyn AiStore>) {
         "references/analytics-and-approvals.md".to_string(),
         BUILTIN_REF_ANALYTICS.to_string(),
     );
+    files.insert(
+        "references/knowledge-base.md".to_string(),
+        BUILTIN_REF_KNOWLEDGE.to_string(),
+    );
 
     let rec = SkillRecord {
         id: prev
@@ -250,6 +254,7 @@ const BUILTIN_SKILL_MD: &str = r#"# TestX NG 业务流程与排障导航
 | 测试机实时排障（目录浏览、读日志、截屏、修改配置、远程 Shell） | `load_skill(slug="testx-business-workflow", file="references/machine-diagnostics.md")` |
 | 发起/重跑/取消任务、分布式调度排查、失败归因闭环 | `load_skill(slug="testx-business-workflow", file="references/execution-and-triage.md")` |
 | 语义统计分析报表与单卡/批量/组合审批规范 | `load_skill(slug="testx-business-workflow", file="references/analytics-and-approvals.md")` |
+| 知识库检索、证据引用与插图查证规范 | `load_skill(slug="testx-business-workflow", file="references/knowledge-base.md")` |
 
 ## 全局铁律
 1. **先查后写**：执行任何业务动作前先用 `capability_search` → `capability_describe` → `capability_invoke`。
@@ -304,4 +309,26 @@ const BUILTIN_REF_ANALYTICS: &str = r#"# 语义分析与单卡批量/组合审�
 补充：
 - 只读能力也支持 `items`（同构批量查多对象）与 `steps`（异构多步只读组合），免审批直接返回聚合结果。
 - `capability_invoke` 写操作在 `Request Review` 模式下只生成草稿卡片，确认前绝不声称已执行；若批量执行出现部分失败，用户可在卡片内点击「仅对失败项重新生成草稿」继续处理。
+"#;
+
+const BUILTIN_REF_KNOWLEDGE: &str = r#"# 知识库检索、证据引用与治理规范
+
+## 一、四步渐进式知识检索（直连工具，零嵌套代理）
+1. **范围优先与选源**：
+   - 若用户消息携带 `<testx-knowledge-scope>`（来自前端 `@` 选择），必须将其中的 `space_ids` / `kb_ids` / `doc_ids` 原样传入 `knowledge_search`（或针对单个指定 `doc_id` 直接调用 `knowledge_read_document`），绝不越权或越界搜索；
+   - 未指定范围且存在多个知识库时，优先根据系统提示词中的知识库目录名称/简介选取匹配 `kb_ids` 检索；不清楚文档分布时先调 `knowledge_catalog`。
+2. **检索词与模式策略**：
+   - 默认调用 `knowledge_search(mode="hybrid")`（pgvector 语义 + Tantivy 中文 BM25 + RRF + Rerank）；
+   - 排查精确术语、错误码、报错原文、编号、配置键或函数名时，改用 `mode="keyword"`；概念性/语义改写问题可用 `mode="semantic"`；
+   - `hybrid` 和 `semantic` 模式下将 `query` 写成**完整自然语言问句**而非零散关键词列表；首轮结果不理想时改写问句或切 `keyword` 重试，复杂问题拆分子查询，证据充分后及时停止。
+3. **渐进精读与看图**：
+   - 命中片段截断，或需核对完整表格、数字、代码配置与前后章节时，调用 `knowledge_read_document(doc_id, around_chunk=<chunk_index>, context=2)` 读取相邻上下文（或 `start_chunk`/`limit` 顺序分页）；已完整返回的内容不必重复读取；
+   - 涉及精确引文、数字、金额、日期或代码时必须核对原文分块，不要只依赖摘要或元数据；
+   - 片段提示含内嵌图片（`asset_ids`）且文字不足以确认视觉细节时，调用 `knowledge_read_image(doc_id, asset_index)` 直接查看原图。
+4. **忠实证据与强制引用**：
+   - 严格依据检索到的原文回答，清晰区分原文事实与推断；若多来源冲突则对比来源/时间并说明分歧；资料不足时明确指出缺失与下一步建议，切勿把「未检索到」当成「不存在」的证明；
+   - 引用知识库结论时，在句末原样保留工具返回的 `[文件名](#evidence:REF)` 链接，严禁修改、合并或凭空编造 REF。
+
+## 二、知识库治理操作
+- 创建/修改/删除知识空间与知识库、更新成员权限、重建索引、重解析/停止/移动/删除文档均可通过 `capability_search(domain="knowledge")` 发现对应的 `knowledge.*` 命令并经审批卡片安全执行。
 "#;

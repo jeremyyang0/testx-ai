@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod domain;
 pub mod gateway;
 pub mod httpapi;
+pub mod knowledge;
 pub mod mcp_client;
 pub mod session_store;
 pub mod skills;

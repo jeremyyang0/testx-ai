@@ -29,6 +29,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0002_thinking_and_permission_mode.sql",
         include_str!("../../migrations/0002_thinking_and_permission_mode.sql"),
     ),
+    (
+        "0003_knowledge_base.sql",
+        include_str!("../../migrations/0003_knowledge_base.sql"),
+    ),
+    (
+        "0004_kb_doc_path_aliases.sql",
+        include_str!("../../migrations/0004_kb_doc_path_aliases.sql"),
+    ),
 ];
 
 #[async_trait]

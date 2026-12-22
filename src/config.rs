@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 pub struct Config {
     pub server_addr: String,
     pub database_url: String,
+    pub db_max_connections: u32,
     pub testx_core_url: String,
     pub internal_token: String,
     pub secret_key: String,
@@ -20,6 +21,10 @@ impl Config {
     pub fn load_from_env() -> Self {
         let server_addr = env_or("TESTX_AI_ADDR", ":18091");
         let database_url = env_or_alt("TESTX_AI_DATABASE_URL", "TESTX_DATABASE_URL", "");
+        let db_max_connections = env_or("TESTX_AI_DB_MAX_CONNECTIONS", "24")
+            .parse::<u32>()
+            .unwrap_or(24)
+            .clamp(4, 128);
         let testx_core_url = env_or("TESTX_CORE_URL", "http://127.0.0.1:18090")
             .trim_end_matches('/')
             .to_string();
@@ -60,6 +65,7 @@ impl Config {
         Self {
             server_addr,
             database_url,
+            db_max_connections,
             testx_core_url,
             internal_token,
             secret_key,

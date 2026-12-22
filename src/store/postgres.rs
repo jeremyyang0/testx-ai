@@ -16,8 +16,20 @@ pub struct PostgresAiStore {
 
 impl PostgresAiStore {
     pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
+        Self::connect_with_pool_size(database_url, 24).await
+    }
+
+    pub async fn connect_with_pool_size(
+        database_url: &str,
+        max_connections: u32,
+    ) -> anyhow::Result<Self> {
+        let max_conns = max_connections.clamp(4, 128);
+        let min_conns = (max_conns / 8).clamp(2, 8);
         let pool = PgPoolOptions::new()
-            .max_connections(16)
+            .max_connections(max_conns)
+            .min_connections(min_conns)
+            .idle_timeout(std::time::Duration::from_secs(300))
+            .acquire_timeout(std::time::Duration::from_secs(10))
             .connect(database_url)
             .await?;
         let store = Self { pool };

@@ -32,9 +32,14 @@ async fn main() {
 
     let cfg = Config::load_from_env();
     let (store, kb_store): (Arc<dyn AiStore>, Arc<dyn KbStore>) = if !cfg.database_url.is_empty() {
-        match PostgresAiStore::connect(&cfg.database_url).await {
+        match PostgresAiStore::connect_with_pool_size(&cfg.database_url, cfg.db_max_connections)
+            .await
+        {
             Ok(pg) => {
-                info!("已连接 PostgreSQL 并完成 ai schema (含 pgvector 知识库表) 迁移");
+                info!(
+                    db_max_connections = cfg.db_max_connections,
+                    "已连接 PostgreSQL 并完成 ai schema (含 pgvector 知识库表) 迁移"
+                );
                 let kb: Arc<dyn KbStore> = Arc::new(PostgresKbStore::new(pg.pool().clone()));
                 (Arc::new(pg), kb)
             }

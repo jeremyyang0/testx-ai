@@ -7,6 +7,7 @@
 //! - 写操作审批确认/取消后写入 `platform_action` 自定义条目，经 `entry_projectors` 自动投影进下一轮 LLM 上下文；
 //! - 支持会话树查看、回溯（`navigate_tree`）、分叉（`fork`）、克隆（`clone`）、压缩与 Markdown 导出。
 
+pub mod budget;
 pub mod tools;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -32,10 +33,13 @@ use rpi_ai::types::{
 };
 use rpi_ai::{Model, Provider};
 use rpi_harness::agent_harness::{AgentHarness, AgentLane, CompactionOutcome, HarnessRunOutcome};
-use rpi_harness::session::context::CustomEntryContextMessageProjector;
+use rpi_harness::compaction::estimate_context_tokens;
+use rpi_harness::session::context::{
+    build_session_context, CustomEntryContextMessageProjector, SessionContextBuildOptions,
+};
 use rpi_harness::session::session::Session;
 use rpi_harness::session::types::{Entry, ForkOptions, SessionStorage};
-use rpi_harness::types::{AgentHarnessOptions, HarnessTool, ToolReplay};
+use rpi_harness::types::{AgentHarnessOptions, CompactionSettings, HarnessTool, ToolReplay};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, Mutex};
@@ -57,9 +61,9 @@ use crate::store::AiStore;
 use crate::testx_client::TestXCoreClient;
 use crate::workspace::tools::{
     AnalyticsMetaTool, AnalyticsQueryTool, AskUserTool, CapabilityDescribeTool,
-    CapabilityInvokeTool, CapabilitySearchTool, KnowledgeCatalogTool, KnowledgeReadDocumentTool,
-    KnowledgeReadImageTool, KnowledgeSearchTool, LoadSkillTool, ReadAttachmentTool,
-    ToolRuntimeContext,
+    CapabilityInvokeTool, CapabilitySearchTool, GrepAttachmentTool, KnowledgeCatalogTool,
+    KnowledgeReadDocumentTool, KnowledgeReadImageTool, KnowledgeSearchTool, ListAttachmentsTool,
+    LoadSkillTool, QueryAttachmentJsonTool, ReadAttachmentTool, ToolRuntimeContext,
 };
 
 const RING_BUFFER_CAPACITY: usize = 512;
@@ -259,8 +263,22 @@ impl HubEmitter {
                     }),
                 );
             }
-            AgentEvent::TurnEnd { .. } => {
-                self.hub.emit("turn_end", json!({}));
+            AgentEvent::TurnEnd { message, .. } => {
+                let mut payload = json!({});
+                if let AgentMessage::Assistant(a) = message {
+                    let ctx_tokens = a.usage.context_tokens();
+                    if ctx_tokens > 0 || a.usage.total_tokens > 0 {
+                        payload["usage"] = json!({
+                            "input": a.usage.input,
+                            "output": a.usage.output,
+                            "cache_read": a.usage.cache_read,
+                            "cache_write": a.usage.cache_write,
+                            "context_tokens": ctx_tokens,
+                            "total_tokens": a.usage.total_tokens,
+                        });
+                    }
+                }
+                self.hub.emit("turn_end", payload);
             }
             AgentEvent::AgentEnd { .. } => {
                 self.hub.emit("agent_end", json!({}));
@@ -379,8 +397,34 @@ impl WorkspaceOrchestrator {
         .await
         .map_err(|e| format!("加载会话树失败: {e}"))?;
 
-        let (messages, tree_nodes, active_leaf) = project_session_view(&storage, &session.id).await?;
+        let (messages, tree_nodes, active_leaf, branch) =
+            project_session_view(&storage, &session.id).await?;
         let hub = self.hub_for(&session.id);
+
+        // 结合当前会话绑定模型（或工作台默认模型）计算活跃上下文窗口占用，自动遵循最新压缩边界与过期工具结果
+        let agent_cfg = self.store.get_agent_config().await.unwrap_or_default();
+        let proj_model = match session.project_id.as_deref() {
+            Some(pid) if !pid.is_empty() => self
+                .store
+                .get_project(pid)
+                .await
+                .ok()
+                .and_then(|p| p.default_model_id),
+            _ => None,
+        };
+        let requested_model = session
+            .model_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(proj_model.as_deref())
+            .or(agent_cfg.default_model_id.as_deref());
+        let context_window: u64 = self
+            .gateway
+            .resolve_chat_model(requested_model)
+            .await
+            .map(|m| m.context_window.max(4096) as u64)
+            .unwrap_or(128_000);
+        let context_usage = compute_context_usage(&branch, context_window);
 
         let audits = self
             .core_client
@@ -401,6 +445,7 @@ impl WorkspaceOrchestrator {
             "running": hub.is_running(),
             "pending_steers": hub.pending_steers_snapshot(),
             "active_leaf_id": active_leaf,
+            "context_usage": context_usage,
             "messages": messages,
             "tree": tree_nodes,
             "audits": audits,
@@ -657,6 +702,12 @@ impl WorkspaceOrchestrator {
                 .with_replay(ToolReplay::Never),
             HarnessTool::new(Arc::new(LoadSkillTool::new(tool_ctx.clone())))
                 .with_replay(ToolReplay::Safe),
+            HarnessTool::new(Arc::new(ListAttachmentsTool::new(tool_ctx.clone())))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(Arc::new(GrepAttachmentTool::new(tool_ctx.clone())))
+                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(Arc::new(QueryAttachmentJsonTool::new(tool_ctx.clone())))
+                .with_replay(ToolReplay::Safe),
             HarnessTool::new(Arc::new(ReadAttachmentTool::new(tool_ctx.clone())))
                 .with_replay(ToolReplay::Safe),
             HarnessTool::new(Arc::new(KnowledgeCatalogTool::new(tool_ctx.clone())))
@@ -674,8 +725,10 @@ impl WorkspaceOrchestrator {
             .mcp_client
             .load_user_mcp_tools(
                 &self.store,
+                Arc::clone(&self.attachments),
                 self.gateway.secret_key(),
                 &ident.user_id,
+                &session_rec.id,
                 agent_cfg.allow_user_mcp,
                 &agent_cfg.mcp_allowed_hosts,
             )
@@ -689,8 +742,9 @@ impl WorkspaceOrchestrator {
             .map(|t| t.tool.schema().name.clone())
             .collect();
 
-        // 4. 构造 AgentHarness（注入 `platform_action` 投影器与实时 HubEmitter）
+        // 4. 构造 AgentHarness（注入 `platform_action` 投影器、自适应压缩阈值与实时 HubEmitter）
         let mut opts = AgentHarnessOptions::default();
+        opts.compaction = build_compaction_settings(rpi_model.context_window);
         opts.model = rpi_model;
         opts.thinking_level = parse_thinking_level(&thinking_str, model_rec.supports_reasoning);
         opts.system_prompt = Some(system_prompt);
@@ -754,7 +808,7 @@ impl WorkspaceOrchestrator {
                     }
                 } else {
                     text_att_notes.push(format!(
-                        "- 附件 `{}` (attachment_id={}, kind={}, {}B)，可用 `read_attachment` 分页阅读。预览：{}",
+                        "- 附件 `{}` (attachment_id={}, kind={}, {}B)，大文件优先用 `grep_attachment` / `query_attachment_json` 定位，必要时用 `read_attachment` 分页阅读。预览：{}",
                         rec.filename,
                         rec.id,
                         rec.kind,
@@ -1074,6 +1128,7 @@ impl WorkspaceOrchestrator {
             )?;
             let rpi_session = Session::new(Arc::new(storage), None);
             let mut opts = AgentHarnessOptions::default();
+            opts.compaction = build_compaction_settings(rpi_model.context_window);
             opts.model = rpi_model;
             opts.thinking_level = ThinkingLevel::Off;
             opts.session = rpi_session;
@@ -1192,7 +1247,7 @@ impl WorkspaceOrchestrator {
         )
         .await
         .map_err(|e| format!("加载会话失败: {e}"))?;
-        let (messages, _, _) = project_session_view(&storage, &session.id).await?;
+        let (messages, _, _, _) = project_session_view(&storage, &session.id).await?;
         let mut md = format!("# {}\n\n> 会话 ID: `{}`\n\n", session.title, session.id);
         for msg in messages {
             let role = msg["role"].as_str().unwrap_or("unknown");
@@ -1375,7 +1430,7 @@ fn build_system_prompt(
     let permission_rule = if permission_mode == "bypass" {
         "2. 当前会话处于 **Bypass（免审批全自动）模式**：只读诊断与所有写操作/远程 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、批量/组合操作等）都会在调用 `capability_invoke` 时立即执行并返回真实结果，无需等待用户手动确认。请严谨核对参数并基于真实返回结果汇报；\n"
     } else {
-        "2. 当前会话处于 **Request Review（审批保护）模式**：测试机只读诊断（`machine.file_list`、`machine.file_read`、`machine.screenshot`）直接执行，写操作与远程命令（`machine.exec`、`machine.file_write`、`machine.file_edit`）自动生成审批卡片，用户确认前绝不宣称已执行；\n"
+        "2. 当前会话处于 **Request Review（审批保护）模式**：测试机只读诊断（`machine.file_list`、`machine.file_glob`、`machine.file_grep`、`machine.file_read`、`machine.screenshot`）直接免审批执行，写操作与远程命令（`machine.exec`、`machine.file_write`、`machine.file_edit`）自动生成审批卡片，用户确认前绝不宣称已执行；\n"
     };
     let mut s = format!(
         "你是 TestX NG 自动化测试平台的智能助手「{}」。\n\
@@ -1384,7 +1439,7 @@ fn build_system_prompt(
          1. 涉及平台查询与操作前先使用 `capability_search` / `capability_describe` 确认命令、参数与 `batchable` 属性；\n\
          {}\
          3. 批量与组合操作规范：对多个对象执行同一 `batchable=true` 写能力时，严禁循环多次调用刷出多张卡片，必须一次调用 `capability_invoke` 传入 `command_id` + `items`（共用修改放 `values`，未改字段自动保留各对象原值）；组合多个不同 `batchable=true` 写能力（无新建 ID 依赖）时传 `steps` 合并为 1 张组合卡片；仅 `batchable=false` 能力（如 `project.delete`、`machine.exec`、`machine.file_write`、`machine.file_edit`）单独调用；\n\
-         4. 统计分析先调用 `analytics_meta` 再调用 `analytics_query`；\n\
+         4. 统计分析与上下文节制规范：全局统计、聚合分布、失败排行、用例按错误类型/机器归类等优先调用 `analytics_meta` + `analytics_query`（数据库侧聚合）；调用 `machine.list` / `failure.list` / `execution.cases` / `project.list` 等列表能力时务必按需传过滤条件（`keyword`、`status`、`project_id`、`machine_code` 等）避免无谓翻页；排查任务长日志或测试机大目录/大日志时优先使用 `execution.logs(keyword=...)`、`machine.file_glob` 与 `machine.file_grep` 先定位再读片段；若工具返回提示超长并给出 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment`（关键词/正则检索）精准提取，必要时用 `read_attachment` 精读目标行段，历史 `attachment_id` 被折叠或压缩后可用 `list_attachments` 找回；\n\
          5. 平台对象引用规范：若用户消息包含 `<testx-context-mentions>`，表示用户通过 `@` 明确指定了平台对象（项目 `project`、任务 `task`、测试机 `machine`、任务模板 `template`、测试框架 `framework`、超融合集群 `hci_cluster` 等），请直接基于其中提供的精确 `id` / `machine_code` / `framework_name` 等字段调用平台工具查询或操作，不要猜测或重复模糊检索；\n\
          6. 回答简洁、结构清晰，使用中文并给出可验证的依据。\n\
          \n\
@@ -1500,10 +1555,62 @@ fn extract_user_text(msg: &AgentMessage) -> Option<String> {
     }
 }
 
+/// 按模型上下文窗口自适应计算自动压缩阈值：
+/// - 预留 ~22% 窗口（16k..=48k，小窗口不超过 50%）提前触发自动压缩，规避 chars/4 低估与单次大查询直接踩破上限；
+/// - 保留最近 ~12% 窗口（8k..=24k）作为 `retained_tail`。
+pub fn build_compaction_settings(context_window: u64) -> CompactionSettings {
+    let win = context_window.max(4096) as i64;
+    let max_reserve = (win / 2).max(2048);
+    let reserve_tokens = ((win as f64 * 0.22).round() as i64)
+        .clamp(16_384, 48_000)
+        .min(max_reserve);
+    let max_keep = (win / 3).max(1024);
+    let keep_recent_tokens = ((win as f64 * 0.12).round() as i64)
+        .clamp(8_192, 24_000)
+        .min(max_keep);
+    CompactionSettings {
+        enabled: true,
+        reserve_tokens,
+        keep_recent_tokens,
+    }
+}
+
+fn compute_context_usage(branch: &[Entry], context_window: u64) -> Value {
+    let window = context_window.max(4096);
+    let compaction = build_compaction_settings(window);
+    let threshold = (window as i64 - compaction.reserve_tokens).max(0);
+    if branch.is_empty() {
+        return json!({
+            "used_tokens": 0,
+            "context_window": window,
+            "reserve_tokens": compaction.reserve_tokens,
+            "compaction_threshold": threshold,
+            "usage_percent": 0.0,
+            "measured": false,
+        });
+    }
+    let build_opts = SessionContextBuildOptions {
+        entry_transforms: Vec::new(),
+        entry_projectors: build_entry_projectors(),
+    };
+    let ctx = build_session_context(branch, &build_opts);
+    let est = estimate_context_tokens(&ctx.messages);
+    let used = est.tokens.max(0);
+    let pct = (((used as f64 / window as f64) * 1000.0).round() / 10.0).clamp(0.0, 100.0);
+    json!({
+        "used_tokens": used,
+        "context_window": window,
+        "reserve_tokens": compaction.reserve_tokens,
+        "compaction_threshold": threshold,
+        "usage_percent": pct,
+        "measured": est.last_usage_index.is_some(),
+    })
+}
+
 async fn project_session_view(
     storage: &DbSessionStorage,
     session_id: &str,
-) -> Result<(Vec<Value>, Vec<Value>, Option<String>), String> {
+) -> Result<(Vec<Value>, Vec<Value>, Option<String>, Vec<Entry>), String> {
     let lanes = storage.get_lanes().await.unwrap_or_default();
     let active_leaf = lanes
         .iter()
@@ -1552,7 +1659,7 @@ async fn project_session_view(
         })
         .collect();
 
-    Ok((messages, tree_nodes, active_leaf))
+    Ok((messages, tree_nodes, active_leaf, branch))
 }
 
 fn entry_kind_label(entry: &Entry) -> &'static str {
@@ -1788,6 +1895,7 @@ fn entry_to_display_message(entry: &Entry, session_id: &str) -> Option<Value> {
                     "usage": {
                         "input": a.usage.input,
                         "output": a.usage.output,
+                        "context_tokens": a.usage.context_tokens(),
                         "total_tokens": a.usage.total_tokens,
                     }
                 }))
@@ -1809,7 +1917,7 @@ fn entry_to_display_message(entry: &Entry, session_id: &str) -> Option<Value> {
                     "tool_name": tr.tool_name,
                     "is_error": tr.is_error,
                     "text": txt.chars().take(2000).collect::<String>(),
-                    "details": tr.details,
+                    "details": tr.details.as_ref().map(budget::strip_internal_details),
                     "timestamp": m.base.timestamp,
                 }))
             }
@@ -1898,5 +2006,25 @@ mod tests {
         );
         assert!(hub.pending_steers_snapshot().is_empty());
         assert!(hub.take_matching_steer("只回复总数即可").is_none());
+    }
+
+    #[test]
+    fn adaptive_compaction_settings_scale_with_context_window() {
+        let s200k = build_compaction_settings(200_000);
+        assert!(s200k.enabled);
+        assert_eq!(s200k.reserve_tokens, 44_000);
+        assert_eq!(s200k.keep_recent_tokens, 24_000);
+
+        let s128k = build_compaction_settings(128_000);
+        assert_eq!(s128k.reserve_tokens, 28_160);
+        assert_eq!(s128k.keep_recent_tokens, 15_360);
+
+        let s64k = build_compaction_settings(64_000);
+        assert_eq!(s64k.reserve_tokens, 16_384);
+        assert_eq!(s64k.keep_recent_tokens, 8_192);
+
+        let s8k = build_compaction_settings(8_192);
+        assert_eq!(s8k.reserve_tokens, 4_096);
+        assert!(s8k.keep_recent_tokens <= 2_730);
     }
 }

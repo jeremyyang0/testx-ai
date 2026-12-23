@@ -21,6 +21,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::attachments::AttachmentService;
 use crate::crypto::decrypt_secret;
 use crate::domain::McpServerRecord;
 use crate::store::AiStore;
@@ -272,11 +273,14 @@ impl RemoteMcpClient {
     }
 
     /// 发现当前用户全部已启用的远程 MCP 服务器上的工具，并包装为 `AgentTool`。
+    #[allow(clippy::too_many_arguments)]
     pub async fn load_user_mcp_tools(
         &self,
         store: &Arc<dyn AiStore>,
+        attachments: Arc<AttachmentService>,
         secret_key: &str,
         user_id: &str,
+        session_id: &str,
         allow_user_mcp: bool,
         allowed_hosts: &[String],
     ) -> Vec<Arc<dyn AgentTool>> {
@@ -325,6 +329,9 @@ impl RemoteMcpClient {
                 let tool_name = format!("mcp__{safe_srv}__{}", sanitize_tool_ident(&t.name));
                 out.push(Arc::new(RemoteMcpTool {
                     client: self.clone(),
+                    attachments: Arc::clone(&attachments),
+                    user_id: user_id.to_string(),
+                    session_id: session_id.to_string(),
                     server_id: srv.id.clone(),
                     server_url: srv.url.clone(),
                     headers: headers.clone(),
@@ -386,6 +393,9 @@ fn parse_last_sse_json(body: &str) -> Option<Value> {
 
 struct RemoteMcpTool {
     client: RemoteMcpClient,
+    attachments: Arc<AttachmentService>,
+    user_id: String,
+    session_id: String,
     server_id: String,
     server_url: String,
     headers: BTreeMap<String, String>,
@@ -437,11 +447,37 @@ impl AgentTool for RemoteMcpTool {
                 }
             }
         }
-        let text = if text_parts.is_empty() {
-            serde_json::to_string_pretty(&result).unwrap_or_default()
+        let raw_text = if text_parts.is_empty() {
+            serde_json::to_string(&result).unwrap_or_default()
         } else {
             text_parts.join("\n")
         };
+        let (text, truncated, overflow_att_id) = crate::workspace::budget::finalize_text_for_llm(
+            Some((
+                self.attachments.as_ref(),
+                &self.user_id,
+                &self.session_id,
+            )),
+            &format!("mcp_{}", self.remote_name),
+            &raw_text,
+            crate::workspace::budget::DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+        )
+        .await;
+        let mut details = result;
+        if let Some(att_id) = overflow_att_id {
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert("overflow_attachment_id".to_string(), json!(att_id));
+            }
+        }
+        if truncated || text.chars().count() > crate::workspace::budget::AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            crate::workspace::budget::attach_provider_retention(
+                &mut details,
+                "mcp",
+                &self.server_id,
+                &self.remote_name,
+                4,
+            );
+        }
 
         Ok(AgentToolResult {
             content: vec![TextContentOrImage::Text(TextContent {
@@ -449,7 +485,7 @@ impl AgentTool for RemoteMcpTool {
                 text,
                 text_signature: None,
             })],
-            details: result,
+            details,
             usage: None,
             added_tool_names: vec![],
             terminate: false,

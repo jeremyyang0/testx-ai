@@ -704,3 +704,640 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
         "expected bypass command stdout returned to LLM: {second_body}"
     );
 }
+
+#[tokio::test]
+async fn tool_output_budget_overflow_attachment_expiry_and_context_usage() {
+    let recorded_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let llm_queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1 Req 1: 模型调用 capability_describe + machine.list(超大返回) + analytics_query
+        [
+            sse_chunk(json!({"id":"g1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"capability_describe","arguments":"{\"command_id\":\"execution.create\"}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"g1","model":"qwen-200k","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"t2","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.list\",\"payload\":{}}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"g1","model":"qwen-200k","choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"t3","type":"function","function":{"name":"analytics_query","arguments":"{\"dataset\":\"machines\",\"measures\":[\"count\"],\"dimensions\":[\"os_type\"],\"title\":\"机器分布\"}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"g1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1000,"completion_tokens":80,"total_tokens":1080}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Turn 1 Req 2: 助手基于精简结果作答
+        [
+            sse_chunk(json!({"id":"g2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"已查看机器分布与命令参数。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"g2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4200,"completion_tokens":40,"total_tokens":4240}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Turn 2 Req 3: 中间回合（此时 capability_describe 距最新助手回复 1 轮，仍保留）
+        [
+            sse_chunk(json!({"id":"g3","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"第二轮回复完成。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"g3","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4400,"completion_tokens":30,"total_tokens":4430}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Turn 3 Req 4: 超过 additionalTurns=1 后，capability_describe 在发往模型时必须自动过期折叠
+        [
+            sse_chunk(json!({"id":"g4","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"第三轮回复完成。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"g4","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3800,"completion_tokens":30,"total_tokens":3830}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+    ])));
+
+    let rec_clone = Arc::clone(&recorded_llm_reqs);
+    let q_clone = Arc::clone(&llm_queue);
+    let llm_upstream = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let rec = Arc::clone(&rec_clone);
+            let q = Arc::clone(&q_clone);
+            async move {
+                rec.lock().unwrap().push(body);
+                let sse = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+            }
+        }),
+    ))
+    .await;
+
+    let big_opts: Vec<Value> = (0..120)
+        .map(|i| json!({ "value": format!("m-{i:03}"), "label": format!("Machine-{i:03}") }))
+        .collect();
+    let big_enum: Vec<String> = (0..120).map(|i| format!("m-{i:03}")).collect();
+    let big_machines: Vec<Value> = (0..400)
+        .map(|i| {
+            json!({
+                "machine_code": format!("m-{i:03}"),
+                "hostname": format!("win-host-{i:03}"),
+                "os_type": "windows",
+                "agent_status": "online",
+                "extra_blob": "Z".repeat(250)
+            })
+        })
+        .collect();
+
+    let mock_core = spawn_router(
+        Router::new()
+            .route(
+                "/api/v1/commands/{id}",
+                get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let opts = big_opts.clone();
+                    let en = big_enum.clone();
+                    async move {
+                        if id == "execution.create" {
+                            Json(json!({
+                                "command": {
+                                    "id": "execution.create",
+                                    "domain": "execution",
+                                    "label": "新建测试任务",
+                                    "mode": "write",
+                                    "batchable": true,
+                                    "input_schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "preferred_machine_code": { "type": "string", "enum": en }
+                                        }
+                                    }
+                                },
+                                "spec": {
+                                    "fields": [
+                                        {
+                                            "key": "preferred_machine_code",
+                                            "label": "指定执行机",
+                                            "widget": "select",
+                                            "options": opts
+                                        }
+                                    ],
+                                    "values": { "parallelism": 1 }
+                                }
+                            }))
+                        } else {
+                            Json(json!({ "command": { "id": id, "mode": "read", "batchable": true } }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/commands/machine.list/execute",
+                post(move || {
+                    let items = big_machines.clone();
+                    async move {
+                        Json(json!({
+                            "ok": true,
+                            "command_id": "machine.list",
+                            "data": { "total": items.len(), "items": items }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/analytics/semantic/query",
+                post(|| async {
+                    Json(json!({
+                        "dataset": "machines",
+                        "columns": [
+                            { "key": "os_type", "label": "操作系统", "kind": "dimension", "value_type": "string" },
+                            { "key": "count", "label": "机器数", "kind": "measure", "value_type": "integer" }
+                        ],
+                        "rows": [{ "os_type": "windows", "count": 400 }],
+                        "truncated": false,
+                        "chart_hint": "bar",
+                        "query": { "dataset": "machines" }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/commands/actions",
+                get(|| async { Json(json!({ "items": [] })) }),
+            ),
+    )
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn AiStore> = Arc::new(MemoryAiStore::new());
+    let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), "test-secret"));
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp_dir.path().to_path_buf(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let core_client = TestXCoreClient::new(&mock_core);
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb3"),
+        "test-secret",
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_base = format!("http://{}", listener.local_addr().unwrap());
+    let internal_token = "tok-budget-test".to_string();
+
+    let orchestrator = Arc::new(WorkspaceOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&gateway),
+        core_client.clone(),
+        Arc::clone(&attachments),
+        Arc::clone(&knowledge),
+        format!("{ai_base}/v1"),
+        internal_token.clone(),
+    ));
+    let app = build_router(AppState {
+        store: Arc::clone(&store),
+        gateway,
+        orchestrator,
+        attachments,
+        knowledge,
+        core_client,
+        mcp_client: RemoteMcpClient::new(),
+        internal_token: internal_token.clone(),
+        secret_key: "test-secret".to_string(),
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let req_hdr = |rb: reqwest::RequestBuilder| {
+        rb.header("X-TestX-Internal-Token", &internal_token)
+            .header("X-TestX-User-Id", "u-budget")
+            .header("X-TestX-Username", "tester")
+            .header("X-TestX-Is-Superuser", "true")
+            .header("X-TestX-Delegated-Auth", "Bearer fake-jwt")
+    };
+
+    let model: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/admin/models")))
+        .json(&json!({
+            "name": "Qwen-200k",
+            "provider": "openai",
+            "model_type": "chat",
+            "model_id": "qwen-200k",
+            "base_url": format!("{llm_upstream}/v1"),
+            "context_window": 200000,
+            "max_tokens": 8192,
+            "is_default": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let sess: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({ "model_id": model["id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["id"].as_str().unwrap().to_string();
+
+    let wait_idle = |expected_reqs: usize| {
+        let client = client.clone();
+        let ai_base = ai_base.clone();
+        let sid = sid.clone();
+        let internal_token = internal_token.clone();
+        let recorded = Arc::clone(&recorded_llm_reqs);
+        async move {
+            for _ in 0..80 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if recorded.lock().unwrap().len() >= expected_reqs {
+                    let detail: Value = client
+                        .get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}"))
+                        .header("X-TestX-Internal-Token", &internal_token)
+                        .header("X-TestX-User-Id", "u-budget")
+                        .header("X-TestX-Username", "tester")
+                        .header("X-TestX-Is-Superuser", "true")
+                        .header("X-TestX-Delegated-Auth", "Bearer fake-jwt")
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    if !detail["running"].as_bool().unwrap_or(true) {
+                        return detail;
+                    }
+                }
+            }
+            panic!("session did not settle after {expected_reqs} requests");
+        }
+    };
+
+    // Turn 1
+    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
+        .json(&json!({ "text": "查一下机器池并看看新建任务参数" }))
+        .send()
+        .await
+        .unwrap();
+    let detail1 = wait_idle(2).await;
+
+    // 校验会话详情包含准确的 context_usage 和自动落盘的溢出附件
+    assert_eq!(detail1["context_usage"]["context_window"], json!(200000));
+    assert_eq!(detail1["context_usage"]["compaction_threshold"], json!(156000));
+    assert!(detail1["context_usage"]["used_tokens"].as_i64().unwrap() > 0);
+    let atts = detail1["attachments"].as_array().unwrap();
+    assert!(
+        atts.iter().any(|a| a["filename"].as_str().unwrap_or("").starts_with("tool_machine_list")),
+        "expected overflow attachment saved for huge machine.list output: {atts:?}"
+    );
+
+    // 校验发往 LLM 的工具结果已瘦身、去重并裁剪
+    {
+        let reqs = recorded_llm_reqs.lock().unwrap();
+        let msgs = reqs[1]["messages"].as_array().unwrap();
+        let tool_contents: Vec<(&str, &str)> = msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().unwrap_or(""),
+                    m["content"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        let t1 = tool_contents.iter().find(|(id, _)| *id == "t1").unwrap().1;
+        assert!(t1.contains("\"options_total\":120") && t1.contains("\"options_truncated\":true"));
+        assert!(!t1.contains("\"input_schema\""));
+
+        let t2 = tool_contents.iter().find(|(id, _)| *id == "t2").unwrap().1;
+        assert!(t2.chars().count() <= 17_000, "machine.list output must be capped, got {} chars", t2.chars().count());
+        assert!(t2.contains("attachment_id="), "truncated output must link overflow attachment: {t2}");
+
+        let t3 = tool_contents.iter().find(|(id, _)| *id == "t3").unwrap().1;
+        assert!(!t3.contains("\"data_view\""), "analytics_query must not duplicate data_view in LLM text: {t3}");
+    }
+
+    // Turn 2 + Turn 3：验证 capability_describe 在超过 additionalTurns=1 后自动过期折叠
+    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
+        .json(&json!({ "text": "继续第二轮" }))
+        .send()
+        .await
+        .unwrap();
+    let _ = wait_idle(3).await;
+
+    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
+        .json(&json!({ "text": "继续第三轮" }))
+        .send()
+        .await
+        .unwrap();
+    let _ = wait_idle(4).await;
+
+    {
+        let reqs = recorded_llm_reqs.lock().unwrap();
+        let msgs = reqs[3]["messages"].as_array().unwrap();
+        let t1_turn3 = msgs
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "t1")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert_eq!(
+            t1_turn3, "[Tool result content expired.]",
+            "expected capability_describe tool result to auto-expire after additionalTurns=1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn attachment_search_list_grep_and_query_json_e2e() {
+    let recorded_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let llm_queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1 Req 1: 触发一个超大的 machine.list 输出，使其自动落盘为 tool_machine_list.json 附件
+        [
+            sse_chunk(json!({"id":"a1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.list\",\"payload\":{}}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"a1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":800,"completion_tokens":40,"total_tokens":840}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Turn 1 Req 2: 调用 list_attachments + grep_attachment（跨会话）
+        [
+            sse_chunk(json!({"id":"a2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"list_attachments","arguments":"{\"pattern\":\"tool_*.json\"}"}},{"index":1,"id":"c3","type":"function","function":{"name":"grep_attachment","arguments":"{\"pattern\":\"win-host-399\",\"filename_glob\":\"tool_*.json\",\"context_lines\":1}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"a2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1800,"completion_tokens":60,"total_tokens":1860}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Turn 1 Req 3: 助手先收尾（我们会拿到真实 attachment_id 后在 Turn 2 调 query_attachment_json）
+        [
+            sse_chunk(json!({"id":"a3","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"已找到 win-host-399 对应的溢出附件。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"a3","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2100,"completion_tokens":30,"total_tokens":2130}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+    ])));
+
+    let rec_clone = Arc::clone(&recorded_llm_reqs);
+    let q_clone = Arc::clone(&llm_queue);
+    let llm_upstream = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let rec = Arc::clone(&rec_clone);
+            let q = Arc::clone(&q_clone);
+            async move {
+                rec.lock().unwrap().push(body);
+                let sse = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+            }
+        }),
+    ))
+    .await;
+
+    let big_machines: Vec<Value> = (0..400)
+        .map(|i| {
+            json!({
+                "machine_code": format!("m-{i:03}"),
+                "hostname": format!("win-host-{i:03}"),
+                "os_type": if i % 4 == 0 { "linux" } else { "windows" },
+                "agent_status": if i == 399 { "offline" } else { "online" },
+                "extra_blob": "Z".repeat(250)
+            })
+        })
+        .collect();
+
+    let mock_core = spawn_router(
+        Router::new()
+            .route(
+                "/api/v1/commands/{id}",
+                get(move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    Json(json!({
+                        "command": {
+                            "id": id,
+                            "domain": "machine",
+                            "label": "查询机器列表",
+                            "mode": "read",
+                            "batchable": true
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/commands/{id}/execute",
+                post(move || {
+                    let items = big_machines.clone();
+                    async move {
+                        Json(json!({
+                            "command_id": "machine.list",
+                            "ok": true,
+                            "data": { "total": 400, "items": items }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/commands/actions",
+                get(|| async { Json(json!({ "items": [] })) }),
+            ),
+    )
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn AiStore> = Arc::new(MemoryAiStore::new());
+    let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), "test-secret"));
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp_dir.path().to_path_buf(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let core_client = TestXCoreClient::new(&mock_core);
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb4"),
+        "test-secret",
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_base = format!("http://{}", listener.local_addr().unwrap());
+    let internal_token = "att-search-token".to_string();
+
+    let orchestrator = Arc::new(WorkspaceOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&gateway),
+        core_client.clone(),
+        Arc::clone(&attachments),
+        Arc::clone(&knowledge),
+        format!("{ai_base}/v1"),
+        internal_token.clone(),
+    ));
+    let app = build_router(AppState {
+        store: Arc::clone(&store),
+        gateway,
+        orchestrator,
+        attachments,
+        knowledge,
+        core_client,
+        mcp_client: RemoteMcpClient::new(),
+        internal_token: internal_token.clone(),
+        secret_key: "test-secret".to_string(),
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let req_hdr = |rb: reqwest::RequestBuilder| {
+        rb.header("X-TestX-Internal-Token", &internal_token)
+            .header("X-TestX-User-Id", "u-search")
+            .header("X-TestX-Username", "tester")
+            .header("X-TestX-Is-Superuser", "true")
+            .header("X-TestX-Delegated-Auth", "Bearer fake-jwt")
+    };
+
+    let model: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/admin/models")))
+        .json(&json!({
+            "name": "Qwen-200k",
+            "provider": "openai",
+            "model_type": "chat",
+            "model_id": "qwen-200k",
+            "base_url": format!("{llm_upstream}/v1"),
+            "context_window": 200000,
+            "is_default": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let sess: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({ "model_id": model["id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["id"].as_str().unwrap().to_string();
+
+    // Turn 1: 触发溢出 + list_attachments + grep_attachment
+    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
+        .json(&json!({ "text": "查一下机器池里 win-host-399 的状态" }))
+        .send()
+        .await
+        .unwrap();
+
+    let mut overflow_att_id = String::new();
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if recorded_llm_reqs.lock().unwrap().len() >= 3 {
+            let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if !detail["running"].as_bool().unwrap_or(true) {
+                overflow_att_id = detail["attachments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["filename"].as_str().unwrap_or("").starts_with("tool_machine_list"))
+                    .and_then(|a| a["id"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                break;
+            }
+        }
+    }
+    assert!(!overflow_att_id.is_empty(), "expected overflow attachment saved");
+
+    // 校验 list_attachments 与 grep_attachment 返回给模型的精简命中结果
+    {
+        let reqs = recorded_llm_reqs.lock().unwrap();
+        let msgs = reqs[2]["messages"].as_array().unwrap();
+        let c2 = msgs
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c2")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(c2.contains(&overflow_att_id) && c2.contains("tool_machine_list.json"), "list_attachments output: {c2}");
+
+        let c3 = msgs
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c3")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(c3.contains("win-host-399") && c3.contains("\"total_matches\":1"), "grep_attachment output: {c3}");
+    }
+
+    // Turn 2: 注入 query_attachment_json 调用（过滤 offline 机器 + 按 os_type 分组聚合）
+    {
+        let args_filter = serde_json::to_string(&json!({
+            "attachment_id": overflow_att_id,
+            "filters": [{ "field": "agent_status", "op": "eq", "value": "offline" }],
+            "fields": ["machine_code", "hostname", "agent_status"]
+        }))
+        .unwrap();
+        let args_group = serde_json::to_string(&json!({
+            "attachment_id": overflow_att_id,
+            "group_by": "os_type"
+        }))
+        .unwrap();
+        let mut q = llm_queue.lock().unwrap();
+        q.push_back([
+            sse_chunk(json!({"id":"a4","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c4","type":"function","function":{"name":"query_attachment_json","arguments":args_filter}},{"index":1,"id":"c5","type":"function","function":{"name":"query_attachment_json","arguments":args_group}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"a4","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2300,"completion_tokens":70,"total_tokens":2370}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat());
+        q.push_back([
+            sse_chunk(json!({"id":"a5","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"仅 m-399 离线，共 300 台 Windows 与 100 台 Linux。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"a5","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2600,"completion_tokens":40,"total_tokens":2640}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat());
+    }
+
+    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
+        .json(&json!({ "text": "统计各系统机器数并找出离线机器" }))
+        .send()
+        .await
+        .unwrap();
+
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if recorded_llm_reqs.lock().unwrap().len() >= 5 {
+            let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if !detail["running"].as_bool().unwrap_or(true) {
+                break;
+            }
+        }
+    }
+
+    let reqs = recorded_llm_reqs.lock().unwrap();
+    let msgs = reqs[4]["messages"].as_array().unwrap();
+    let c4 = msgs
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c4")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    let c4_json: Value = serde_json::from_str(c4).expect("c4 should be compact valid JSON");
+    assert_eq!(c4_json["path"], json!("data.items"));
+    assert_eq!(c4_json["matched_total"], json!(1));
+    assert_eq!(c4_json["items"][0]["machine_code"], json!("m-399"));
+    assert!(c4_json["items"][0].get("extra_blob").is_none(), "fields projection must omit extra_blob");
+
+    let c5 = msgs
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "c5")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    let c5_json: Value = serde_json::from_str(c5).expect("c5 should be compact valid JSON");
+    assert_eq!(c5_json["groups"][0], json!({ "value": "windows", "count": 300 }));
+    assert_eq!(c5_json["groups"][1], json!({ "value": "linux", "count": 100 }));
+}

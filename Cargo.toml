@@ -54,7 +54,7 @@ rpi-harness = { path = "third-party/rpi/crates/rpi-harness", version = "1.3.0" }
 
 [package]
 name = "testx-ai"
-version = "0.2.2"
+version = "0.2.4"
 edition = "2021"
 license = "MIT"
 description = "TestX NG decoupled Rust AI Sidecar: Model Gateway, rpi-harness Agent Engine, PostgreSQL session tree, Streamable HTTP MCP, Markdown Skills & Attachments."

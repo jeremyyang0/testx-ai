@@ -6,7 +6,7 @@
 //! - `analytics_meta` / `analytics_query`（支持自动推送交互式 `data_view` 图表卡片）；
 //! - `ask_user`（异步 HITL 挂起，等待前端提交 `ui_response` 或 `CancellationToken` 中止）；
 //! - `load_skill`（纯 Markdown 渐进式披露）；
-//! - `read_attachment`（分页读取用户上传的文本/日志/解析后文档）。
+//! - `list_attachments` / `grep_attachment` / `query_attachment_json` / `read_attachment`（会话上传文件与超长工具输出溢出附件的通配符列举、关键词/正则检索、JSON 结构化查询与分页阅读）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,13 +22,21 @@ use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::attachments::AttachmentService;
+use crate::attachments::{
+    glob_matches, AttachmentService, GrepOptions, JsonQueryFilter, JsonQueryOptions,
+};
 use crate::domain::{RequestIdentity, SkillRecord};
 use crate::gateway::vision::compress_image_bytes;
 use crate::knowledge::domain::{make_evidence_ref, KbChunkRecord, KbSearchRequest};
 use crate::knowledge::KnowledgeService;
 use crate::store::AiStore;
 use crate::testx_client::TestXCoreClient;
+use crate::workspace::budget::{
+    attach_provider_retention, clip_chars, clip_text_for_llm, finalize_json_for_llm,
+    slim_analytics_query_payload, slim_bypass_confirm_payload, slim_command_describe_payload,
+    slim_command_search_payload, AUTO_EXPIRE_RESULT_THRESHOLD_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+    DISCOVERY_TOOL_MAX_CHARS,
+};
 
 pub type EventCallback = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -108,13 +116,16 @@ impl AgentTool for CapabilitySearchTool {
         let keyword = params["keyword"].as_str().unwrap_or("");
         let domain = params["domain"].as_str().unwrap_or("");
         let mode = params["mode"].as_str().unwrap_or("");
-        let val = self
+        let mut val = self
             .ctx
             .core_client
             .search_commands(self.ctx.delegated_auth.as_deref(), keyword, domain, mode)
             .await
             .map_err(|(_, m)| AgentError::Tool(m))?;
-        let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+        let slim = slim_command_search_payload(&val);
+        let (text, _, _) =
+            finalize_json_for_llm(None, "capability_search", &slim, DISCOVERY_TOOL_MAX_CHARS).await;
+        attach_provider_retention(&mut val, "discovery", "capability_search", "catalog", 1);
         Ok(text_result(text, val))
     }
 }
@@ -204,7 +215,19 @@ impl AgentTool for CapabilityDescribeTool {
             obj.insert("note".to_string(), json!(note));
         }
 
-        let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+        let slim = slim_command_describe_payload(&val, batchable, note);
+        let (text, _, _) = finalize_json_for_llm(
+            Some((
+                self.ctx.attachments.as_ref(),
+                &self.ctx.user_id,
+                &self.ctx.session_id,
+            )),
+            &format!("describe_{cmd_id}"),
+            &slim,
+            DISCOVERY_TOOL_MAX_CHARS,
+        )
+        .await;
+        attach_provider_retention(&mut val, "discovery", "capability_describe", cmd_id, 1);
         Ok(text_result(text, val))
     }
 }
@@ -537,7 +560,7 @@ impl AgentTool for CapabilityInvokeTool {
                         }
                     }
                 }
-                let summary = json!({
+                let mut summary = json!({
                     "mode": "batch_read",
                     "command_id": cmd_id,
                     "total": items.len(),
@@ -545,7 +568,20 @@ impl AgentTool for CapabilityInvokeTool {
                     "failed_count": failed,
                     "items": results,
                 });
-                let text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+                let (text, truncated, _) = finalize_json_for_llm(
+                    Some((
+                        self.ctx.attachments.as_ref(),
+                        &self.ctx.user_id,
+                        &self.ctx.session_id,
+                    )),
+                    &format!("batch_{cmd_id}"),
+                    &summary,
+                    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+                )
+                .await;
+                if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                    attach_provider_retention(&mut summary, "read", "batch_read", &cmd_id, 4);
+                }
                 let mut content = vec![TextContentOrImage::Text(TextContent {
                     kind: TextContentType,
                     text,
@@ -651,14 +687,27 @@ impl AgentTool for CapabilityInvokeTool {
                         }
                     }
                 }
-                let summary = json!({
+                let mut summary = json!({
                     "mode": "plan_read",
                     "total": steps.len(),
                     "succeeded_count": succeeded,
                     "failed_count": failed,
                     "steps": results,
                 });
-                let text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+                let (text, truncated, _) = finalize_json_for_llm(
+                    Some((
+                        self.ctx.attachments.as_ref(),
+                        &self.ctx.user_id,
+                        &self.ctx.session_id,
+                    )),
+                    "plan_read",
+                    &summary,
+                    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+                )
+                .await;
+                if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                    attach_provider_retention(&mut summary, "read", "plan_read", "steps", 4);
+                }
                 let mut content = vec![TextContentOrImage::Text(TextContent {
                     kind: TextContentType,
                     text,
@@ -728,7 +777,21 @@ impl AgentTool for CapabilityInvokeTool {
                 }
                 settled["auto_executed"] = json!(true);
                 (self.ctx.emit_event)("action_card", settled.clone());
-                let out_text = serde_json::to_string_pretty(&confirmed).unwrap_or_default();
+                let slim_out = slim_bypass_confirm_payload(&confirmed);
+                let (out_text, truncated, _) = finalize_json_for_llm(
+                    Some((
+                        self.ctx.attachments.as_ref(),
+                        &self.ctx.user_id,
+                        &self.ctx.session_id,
+                    )),
+                    &format!("bypass_batch_{audit_id}"),
+                    &slim_out,
+                    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+                )
+                .await;
+                if truncated || out_text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                    attach_provider_retention(&mut settled, "action", "bypass_batch", &audit_id, 4);
+                }
                 return Ok(text_result(
                     format!("Bypass 模式已自动执行批量/组合操作（audit_id={audit_id}，标题：{title}）。结果：\n{out_text}"),
                     settled,
@@ -799,8 +862,22 @@ impl AgentTool for CapabilityInvokeTool {
                 }
             }
 
-            let text = serde_json::to_string_pretty(&res).unwrap_or_default();
-            return Ok(text_result(text, res));
+            let mut details = res;
+            let (text, truncated, _) = finalize_json_for_llm(
+                Some((
+                    self.ctx.attachments.as_ref(),
+                    &self.ctx.user_id,
+                    &self.ctx.session_id,
+                )),
+                &cmd_id,
+                &details,
+                DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+            )
+            .await;
+            if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                attach_provider_retention(&mut details, "read", &cmd_id, &cmd_id, 4);
+            }
+            return Ok(text_result(text, details));
         }
 
         // 写命令：request_review 生成待审批草稿卡片；bypass 模式下创建审计并立即自动确认执行
@@ -850,7 +927,21 @@ impl AgentTool for CapabilityInvokeTool {
             }
             settled["auto_executed"] = json!(true);
             (self.ctx.emit_event)("action_card", settled.clone());
-            let out_text = serde_json::to_string_pretty(&confirmed).unwrap_or_default();
+            let slim_out = slim_bypass_confirm_payload(&confirmed);
+            let (out_text, truncated, _) = finalize_json_for_llm(
+                Some((
+                    self.ctx.attachments.as_ref(),
+                    &self.ctx.user_id,
+                    &self.ctx.session_id,
+                )),
+                &format!("bypass_{cmd_id}"),
+                &slim_out,
+                DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+            )
+            .await;
+            if truncated || out_text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                attach_provider_retention(&mut settled, "action", &cmd_id, &audit_id, 4);
+            }
             return Ok(text_result(
                 format!("Bypass 模式已免审批自动执行 `{cmd_id}`（audit_id={audit_id}，标题：{title}）。执行结果：\n{out_text}"),
                 settled,
@@ -915,13 +1006,21 @@ impl AgentTool for AnalyticsMetaTool {
         _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
     ) -> Result<AgentToolResult, AgentError> {
         let ds = params["dataset"].as_str().unwrap_or("");
-        let val = self
+        let mut val = self
             .ctx
             .core_client
             .analytics_meta(self.ctx.delegated_auth.as_deref(), ds)
             .await
             .map_err(|(_, m)| AgentError::Tool(m))?;
-        let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+        let (text, _, _) =
+            finalize_json_for_llm(None, "analytics_meta", &val, DISCOVERY_TOOL_MAX_CHARS).await;
+        attach_provider_retention(
+            &mut val,
+            "discovery",
+            "analytics_meta",
+            if ds.is_empty() { "all" } else { ds },
+            1,
+        );
         Ok(text_result(text, val))
     }
 }
@@ -991,6 +1090,7 @@ impl AgentTool for AnalyticsQueryTool {
             .analytics_query(self.ctx.delegated_auth.as_deref(), &params)
             .await
             .map_err(|(_, m)| AgentError::Tool(m))?;
+        let llm_payload = slim_analytics_query_payload(&val, &title);
         if show {
             let dv = json!({
                 "id": Uuid::new_v4().to_string(),
@@ -1006,7 +1106,21 @@ impl AgentTool for AnalyticsQueryTool {
                 obj.insert("data_view".to_string(), dv);
             }
         }
-        let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+        let ds_label = val["dataset"].as_str().unwrap_or("analytics").to_string();
+        let (text, truncated, _) = finalize_json_for_llm(
+            Some((
+                self.ctx.attachments.as_ref(),
+                &self.ctx.user_id,
+                &self.ctx.session_id,
+            )),
+            &format!("analytics_{ds_label}"),
+            &llm_payload,
+            DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+        )
+        .await;
+        if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            attach_provider_retention(&mut val, "analytics", "analytics_query", &ds_label, 4);
+        }
         Ok(text_result(text, val))
     }
 }
@@ -1208,7 +1322,7 @@ impl ReadAttachmentTool {
             ctx,
             schema: Tool {
                 name: "read_attachment".into(),
-                description: "分页读取当前会话用户上传的日志、脚本、JSON/CSV 或已解析文档附件。".into(),
+                description: "按行分页精读会话附件（用户上传的日志/文档或工具超长溢出保存的 `tool_*.json`/`tool_*.txt`）。面对大文件时建议先用 `query_attachment_json` 或 `grep_attachment` 定位，再用本工具读取目标行段。".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1255,14 +1369,437 @@ impl AgentTool for ReadAttachmentTool {
         }
         let offset = params["offset_line"].as_u64().unwrap_or(1) as usize;
         let limit = params["limit_lines"].as_u64().unwrap_or(200) as usize;
-        let slice = self
+        let mut slice = self
             .ctx
             .attachments
             .read_text_slice(&rec, offset, limit)
             .await
             .map_err(AgentError::Tool)?;
-        let text = serde_json::to_string_pretty(&slice).unwrap_or_default();
+        let (text, truncated, _) =
+            finalize_json_for_llm(None, "read_attachment", &slice, DEFAULT_TOOL_OUTPUT_MAX_CHARS)
+                .await;
+        if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            attach_provider_retention(&mut slice, "attachment", "read_attachment", id, 4);
+        }
         Ok(text_result(text, slice))
+    }
+}
+
+// 8a. list_attachments（会话内 glob / 清单）
+pub struct ListAttachmentsTool {
+    ctx: ToolRuntimeContext,
+    schema: Tool,
+}
+
+impl ListAttachmentsTool {
+    pub fn new(ctx: ToolRuntimeContext) -> Self {
+        Self {
+            ctx,
+            schema: Tool {
+                name: "list_attachments".into(),
+                description: "列出当前会话内可用附件（包含用户上传文件与超长工具输出自动落盘的 `tool_*.json` / `tool_*.txt`），支持按文件名通配符（glob）与类型筛选，便于在上下文折叠或压缩后快速找回 `attachment_id`。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "可选：文件名通配符过滤（支持 * / ? / {a,b}，如 tool_*.json、*.log）" },
+                        "kind": { "type": "string", "enum": ["text", "document", "image"], "description": "可选：按附件类型过滤" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30 }
+                    }
+                })
+                .into(),
+                constrained_sampling: None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTool for ListAttachmentsTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+    fn label(&self) -> &str {
+        "列出会话附件"
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let pattern = params["pattern"].as_str().unwrap_or("").trim();
+        let kind_filter = params["kind"].as_str().unwrap_or("").trim();
+        let limit = params["limit"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
+
+        let all = self
+            .ctx
+            .store
+            .list_attachments(&self.ctx.user_id, &self.ctx.session_id)
+            .await
+            .map_err(|e| AgentError::Tool(format!("列出会话附件失败: {e}")))?;
+
+        let matched: Vec<_> = all
+            .into_iter()
+            .filter(|rec| {
+                if !kind_filter.is_empty() && !rec.kind.eq_ignore_ascii_case(kind_filter) {
+                    return false;
+                }
+                if !pattern.is_empty() && !glob_matches(pattern, &rec.filename, true) {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        let total = matched.len();
+        let mut items = Vec::with_capacity(total.min(limit));
+        for rec in matched.into_iter().take(limit) {
+            let total_lines = self.ctx.attachments.count_text_lines(&rec).await;
+            let mut obj = serde_json::Map::new();
+            obj.insert("attachment_id".into(), json!(rec.id));
+            obj.insert("filename".into(), json!(rec.filename));
+            obj.insert("kind".into(), json!(rec.kind));
+            obj.insert("mime_type".into(), json!(rec.mime_type));
+            obj.insert("size_bytes".into(), json!(rec.size_bytes));
+            if let Some(lines) = total_lines {
+                obj.insert("total_lines".into(), json!(lines));
+            }
+            obj.insert("created_at".into(), json!(rec.created_at.to_rfc3339()));
+            if !rec.text_preview.trim().is_empty() {
+                obj.insert("preview".into(), json!(clip_chars(rec.text_preview.trim(), 160)));
+            }
+            items.push(Value::Object(obj));
+        }
+
+        let mut payload = json!({
+            "total": total,
+            "returned": items.len(),
+            "truncated": total > items.len(),
+            "items": items,
+        });
+        let (text, _, _) =
+            finalize_json_for_llm(None, "list_attachments", &payload, DISCOVERY_TOOL_MAX_CHARS)
+                .await;
+        attach_provider_retention(&mut payload, "discovery", "list_attachments", "session", 2);
+        Ok(text_result(text, payload))
+    }
+}
+
+// 8b. grep_attachment（会话内关键词/正则检索）
+pub struct GrepAttachmentTool {
+    ctx: ToolRuntimeContext,
+    schema: Tool,
+}
+
+impl GrepAttachmentTool {
+    pub fn new(ctx: ToolRuntimeContext) -> Self {
+        Self {
+            ctx,
+            schema: Tool {
+                name: "grep_attachment".into(),
+                description: "在指定会话附件（或留空 `attachment_id` 时跨当前会话全部文本/日志/溢出附件）内按关键词或正则表达式检索命中行及前后上下文，避免顺序翻页撑爆上下文。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "搜索关键词或正则表达式（默认按纯文本字面量匹配，正则需设 is_regex=true）" },
+                        "attachment_id": { "type": "string", "description": "可选：指定单个附件 ID；留空则检索当前会话全部文本/文档附件" },
+                        "filename_glob": { "type": "string", "description": "可选：跨附件检索时按文件名通配符筛选（如 tool_*.json、*.log）" },
+                        "is_regex": { "type": "boolean", "default": false, "description": "是否按正则表达式解析 pattern（默认 false，安全字面量匹配）" },
+                        "case_insensitive": { "type": "boolean", "default": true, "description": "是否忽略大小写（默认 true）" },
+                        "line_start": { "type": "integer", "minimum": 1, "default": 1, "description": "可选：起始行号（仅单附件检索有效）" },
+                        "line_end": { "type": "integer", "minimum": 1, "description": "可选：结束行号（仅单附件检索有效）" },
+                        "context_lines": { "type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "每条命中前后附带的上下文行数（0..=5）" },
+                        "max_matches": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30, "description": "最多返回的命中条数" },
+                        "count_only": { "type": "boolean", "default": false, "description": "设为 true 时仅返回各附件命中总数，不返回行内容" }
+                    },
+                    "required": ["pattern"]
+                })
+                .into(),
+                constrained_sampling: None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTool for GrepAttachmentTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+    fn label(&self) -> &str {
+        "检索会话附件内容"
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let pattern = params["pattern"].as_str().unwrap_or("").trim().to_string();
+        if pattern.is_empty() {
+            return Err(AgentError::Tool("缺少检索词 pattern".into()));
+        }
+        let is_regex = params["is_regex"].as_bool().unwrap_or(false);
+        let case_insensitive = params["case_insensitive"].as_bool().unwrap_or(true);
+        let line_start = params["line_start"].as_u64().unwrap_or(1).max(1) as usize;
+        let line_end = params["line_end"].as_u64().filter(|&v| v > 0).map(|v| v as usize);
+        let context_lines = params["context_lines"].as_u64().unwrap_or(1).min(5) as usize;
+        let max_matches = params["max_matches"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
+        let count_only = params["count_only"].as_bool().unwrap_or(false);
+
+        let att_id = params["attachment_id"].as_str().unwrap_or("").trim();
+        let mut payload = if !att_id.is_empty() {
+            let rec = self
+                .ctx
+                .store
+                .get_attachment(att_id)
+                .await
+                .map_err(|_| AgentError::Tool("附件不存在".into()))?;
+            if rec.user_id != self.ctx.user_id {
+                return Err(AgentError::Tool("无权访问他人的附件".into()));
+            }
+            self.ctx
+                .attachments
+                .grep_text(
+                    &rec,
+                    &GrepOptions {
+                        pattern,
+                        is_regex,
+                        case_insensitive,
+                        line_start,
+                        line_end,
+                        context_lines,
+                        max_matches,
+                        count_only,
+                    },
+                )
+                .await
+                .map_err(AgentError::Tool)?
+        } else {
+            let filename_glob = params["filename_glob"].as_str().unwrap_or("").trim();
+            let all = self
+                .ctx
+                .store
+                .list_attachments(&self.ctx.user_id, &self.ctx.session_id)
+                .await
+                .map_err(|e| AgentError::Tool(format!("列出会话附件失败: {e}")))?;
+            let targets: Vec<_> = all
+                .into_iter()
+                .filter(|r| {
+                    r.kind != "image"
+                        && (filename_glob.is_empty() || glob_matches(filename_glob, &r.filename, true))
+                })
+                .take(40)
+                .collect();
+
+            let mut files_scanned = 0usize;
+            let mut total_matches = 0usize;
+            let mut returned_matches = 0usize;
+            let mut remaining = max_matches;
+            let mut files_out = Vec::new();
+
+            for rec in &targets {
+                files_scanned += 1;
+                let per_file_cap = if count_only { 1 } else { remaining.max(1) };
+                let res = self
+                    .ctx
+                    .attachments
+                    .grep_text(
+                        rec,
+                        &GrepOptions {
+                            pattern: pattern.clone(),
+                            is_regex,
+                            case_insensitive,
+                            line_start: 1,
+                            line_end: None,
+                            context_lines,
+                            max_matches: per_file_cap,
+                            count_only: count_only || remaining == 0,
+                        },
+                    )
+                    .await;
+                let Ok(val) = res else {
+                    continue;
+                };
+                let matched_n = val["total_matches"].as_u64().unwrap_or(0) as usize;
+                if matched_n == 0 {
+                    continue;
+                }
+                total_matches += matched_n;
+                if !count_only && remaining > 0 {
+                    let got = val["returned_matches"].as_u64().unwrap_or(0) as usize;
+                    returned_matches += got;
+                    remaining = remaining.saturating_sub(got);
+                }
+                files_out.push(val);
+            }
+
+            json!({
+                "scope": "session",
+                "filename_glob": filename_glob,
+                "pattern": pattern,
+                "is_regex": is_regex,
+                "files_scanned": files_scanned,
+                "files_matched": files_out.len(),
+                "total_matches": total_matches,
+                "returned_matches": returned_matches,
+                "truncated": !count_only && total_matches > returned_matches,
+                "files": files_out,
+            })
+        };
+
+        let (text, truncated, _) =
+            finalize_json_for_llm(None, "grep_attachment", &payload, DEFAULT_TOOL_OUTPUT_MAX_CHARS)
+                .await;
+        if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            let item_key = if att_id.is_empty() { "session" } else { att_id };
+            attach_provider_retention(&mut payload, "attachment", "grep_attachment", item_key, 4);
+        }
+        Ok(text_result(text, payload))
+    }
+}
+
+// 8c. query_attachment_json（会话内轻量 jq 结构化查询）
+pub struct QueryAttachmentJsonTool {
+    ctx: ToolRuntimeContext,
+    schema: Tool,
+}
+
+impl QueryAttachmentJsonTool {
+    pub fn new(ctx: ToolRuntimeContext) -> Self {
+        Self {
+            ctx,
+            schema: Tool {
+                name: "query_attachment_json".into(),
+                description: "对 JSON 会话附件（尤其是平台命令/MCP 超长溢出自动保存的 `tool_*.json`）执行结构化路径下钻、条件过滤、字段投影、排序与 `group_by` 分组聚合，一条调用即可从超大 JSON 抽出精简结论。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "attachment_id": { "type": "string", "description": "JSON 附件 ID（可用 list_attachments 查看）" },
+                        "path": { "type": "string", "description": "可选：下钻路径（如 data.items、rows、items[0].cases）；留空时若传了 filters/fields/group_by 会自动探测主数组，否则返回根节点结构摘要" },
+                        "filters": {
+                            "type": "array",
+                            "description": "可选：数组元素过滤条件列表（AND 关系）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "field": { "type": "string", "description": "字段路径（支持点号如 status、analysis.category）" },
+                                    "op": { "type": "string", "enum": ["eq", "neq", "contains", "not_contains", "regex", "in", "not_in", "gt", "gte", "lt", "lte", "exists"], "default": "eq" },
+                                    "value": { "description": "比较值（in/not_in 传数组，exists 传布尔值）" },
+                                    "case_insensitive": { "type": "boolean", "description": "可选：是否忽略大小写（contains/regex 默认 true）" }
+                                },
+                                "required": ["field"]
+                            }
+                        },
+                        "fields": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：仅保留指定字段（支持点号路径），极大压缩返回体积"
+                        },
+                        "group_by": { "type": "string", "description": "可选：按指定字段分组计数并按数量降序返回分布（如 status、machine_code、err.kind）" },
+                        "sort_by": { "type": "string", "description": "可选：按指定字段排序（支持数值与字符串）" },
+                        "sort_order": { "type": "string", "enum": ["asc", "desc"], "default": "asc" },
+                        "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                    },
+                    "required": ["attachment_id"]
+                })
+                .into(),
+                constrained_sampling: None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTool for QueryAttachmentJsonTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+    fn label(&self) -> &str {
+        "查询 JSON 附件"
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let id = params["attachment_id"].as_str().unwrap_or("").trim();
+        if id.is_empty() {
+            return Err(AgentError::Tool("缺少 attachment_id".into()));
+        }
+        let rec = self
+            .ctx
+            .store
+            .get_attachment(id)
+            .await
+            .map_err(|_| AgentError::Tool("附件不存在".into()))?;
+        if rec.user_id != self.ctx.user_id {
+            return Err(AgentError::Tool("无权访问他人的附件".into()));
+        }
+
+        let path = params["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let filters: Vec<JsonQueryFilter> = match params.get("filters") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                .map_err(|e| AgentError::Tool(format!("filters 参数格式错误: {e}")))?,
+            _ => Vec::new(),
+        };
+        let fields = parse_str_array(&params["fields"]);
+        let group_by = params["group_by"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let sort_by = params["sort_by"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let sort_desc = params["sort_order"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("desc"));
+        let offset = params["offset"].as_u64().unwrap_or(0) as usize;
+        let default_lim = if group_by.is_some() { 30 } else { 20 };
+        let limit = params["limit"].as_u64().unwrap_or(default_lim) as usize;
+
+        let mut res = self
+            .ctx
+            .attachments
+            .query_json(
+                &rec,
+                &JsonQueryOptions {
+                    path,
+                    filters,
+                    fields,
+                    group_by,
+                    sort_by,
+                    sort_desc,
+                    offset,
+                    limit,
+                },
+            )
+            .await
+            .map_err(AgentError::Tool)?;
+
+        let (text, truncated, _) = finalize_json_for_llm(
+            None,
+            "query_attachment_json",
+            &res,
+            DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+        )
+        .await;
+        if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            attach_provider_retention(&mut res, "attachment", "query_attachment_json", id, 4);
+        }
+        Ok(text_result(text, res))
     }
 }
 
@@ -1287,7 +1824,9 @@ impl KnowledgeCatalogTool {
                     "type": "object",
                     "properties": {
                         "space_id": { "type": "string", "description": "可选：只查看指定知识空间下的知识库与文档" },
-                        "kb_id": { "type": "string", "description": "可选：列出指定知识库内的文档目录树（doc_id、relative_path、摘要、分块数、图片数）" }
+                        "kb_id": { "type": "string", "description": "可选：列出指定知识库内的文档目录树（doc_id、relative_path、摘要、分块数、图片数）" },
+                        "keyword": { "type": "string", "description": "可选：配合 kb_id 按文件名或路径关键词过滤文档" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50, "description": "可选：配合 kb_id 时最多返回的文档数量" }
                     }
                 })
                 .into(),
@@ -1316,6 +1855,12 @@ impl AgentTool for KnowledgeCatalogTool {
         let space_id = params["space_id"].as_str().unwrap_or("").trim();
 
         if !kb_id.is_empty() {
+            let keyword = params["keyword"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
             let base = self
                 .ctx
                 .knowledge
@@ -1328,8 +1873,22 @@ impl AgentTool for KnowledgeCatalogTool {
                 .list_documents(&self.ctx.identity, kb_id)
                 .await
                 .map_err(|e| AgentError::Tool(e.to_string()))?;
-            let doc_items: Vec<Value> = docs
+            let filtered_docs: Vec<_> = docs
                 .into_iter()
+                .filter(|d| {
+                    if keyword.is_empty() {
+                        return true;
+                    }
+                    format!("{} {}", d.file_name, d.relative_path)
+                        .to_ascii_lowercase()
+                        .contains(&keyword)
+                })
+                .collect();
+            let total_docs = filtered_docs.len();
+            let truncated_docs = total_docs > limit;
+            let doc_items: Vec<Value> = filtered_docs
+                .into_iter()
+                .take(limit)
                 .map(|d| {
                     json!({
                         "doc_id": d.id,
@@ -1339,24 +1898,32 @@ impl AgentTool for KnowledgeCatalogTool {
                         "parse_status": d.parse_status,
                         "chunk_count": d.chunk_count,
                         "image_count": d.image_count,
-                        "summary": d.summary,
+                        "summary": clip_chars(&d.summary, 160),
                     })
                 })
                 .collect();
-            let payload = json!({
+            let mut payload = json!({
                 "kb": {
                     "id": base.base.id,
                     "name": base.base.name,
                     "space_id": base.base.space_id,
                     "space_name": base.space_name,
-                    "description": base.base.description,
+                    "description": clip_chars(&base.base.description, 160),
                 },
+                "total": total_docs,
+                "returned": doc_items.len(),
+                "truncated": truncated_docs,
                 "documents": doc_items,
             });
-            return Ok(text_result(
-                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                payload,
-            ));
+            let (text, _, _) = finalize_json_for_llm(
+                None,
+                "knowledge_catalog",
+                &payload,
+                DISCOVERY_TOOL_MAX_CHARS,
+            )
+            .await;
+            attach_provider_retention(&mut payload, "discovery", "knowledge_catalog", kb_id, 1);
+            return Ok(text_result(text, payload));
         }
 
         let tree = self
@@ -1370,11 +1937,12 @@ impl AgentTool for KnowledgeCatalogTool {
         } else {
             tree.into_iter().filter(|s| s.id == space_id).collect()
         };
-        let payload = json!({ "spaces": filtered });
-        Ok(text_result(
-            serde_json::to_string_pretty(&payload).unwrap_or_default(),
-            payload,
-        ))
+        let mut payload = json!({ "spaces": filtered });
+        let (text, _, _) =
+            finalize_json_for_llm(None, "knowledge_catalog", &payload, DISCOVERY_TOOL_MAX_CHARS)
+                .await;
+        attach_provider_retention(&mut payload, "discovery", "knowledge_catalog", "tree", 1);
+        Ok(text_result(text, payload))
     }
 }
 
@@ -1519,6 +2087,7 @@ impl AgentTool for KnowledgeSearchTool {
             }
         }
 
+        let (final_text, _, _) = clip_text_for_llm(&text, 24_000);
         let details = json!({
             "query": res.query,
             "mode_used": res.mode_used,
@@ -1527,7 +2096,7 @@ impl AgentTool for KnowledgeSearchTool {
             "total_candidates": res.total_candidates,
             "evidences": res.hits,
         });
-        Ok(text_result(text, details))
+        Ok(text_result(final_text, details))
     }
 }
 
@@ -1673,6 +2242,7 @@ impl AgentTool for KnowledgeReadDocumentTool {
             );
         }
 
+        let (final_text, _, _) = clip_text_for_llm(&text, 24_000);
         let details = json!({
             "doc_id": doc.id,
             "file_name": doc.file_name,
@@ -1680,7 +2250,7 @@ impl AgentTool for KnowledgeReadDocumentTool {
             "returned": readable.len(),
             "evidences": evidences,
         });
-        Ok(text_result(text, details))
+        Ok(text_result(final_text, details))
     }
 }
 

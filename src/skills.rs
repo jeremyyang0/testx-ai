@@ -259,7 +259,7 @@ const BUILTIN_SKILL_MD: &str = r#"# TestX NG 业务流程与排障导航
 ## 全局铁律
 1. **先查后写**：执行任何业务动作前先用 `capability_search` → `capability_describe` → `capability_invoke`。
 2. **读写审批分级**：
-   - 只读诊断（`machine.file_list`、`machine.file_read`、`machine.screenshot`、`execution.*`、`analytics.*`）免审批直接执行；
+   - 只读诊断（`machine.file_list`、`machine.file_glob`、`machine.file_grep`、`machine.file_read`、`machine.screenshot`、`execution.*`、`analytics.*`）免审批直接执行；
    - 任何写入与 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、`execution.create` 等）调用 `capability_invoke` 后仅生成**审批卡片**，在用户点击确认前严禁声称已完成。
 3. **高频状态口径**：
    - `tasks.status = 'completed'` 仅代表执行结束，不等于全部通过，必须核对 `failed_cases` / `error_cases`；
@@ -271,8 +271,8 @@ const BUILTIN_REF_MACHINE_DIAG: &str = r#"# 测试机远程排障手册（PZAgen
 
 ## 推荐排障顺序（只读优先 → 最小写入）
 1. 先调用 `machine.get` 确认目标测试机 `agent_status == 'online'` 及 `execution_status`（若为 `busy`，写操作和命令执行会触发忙碌提醒）。
-2. **定位文件**：调用 `machine.file_list` 查看工作区或指定路径；
-3. **读日志/配置**：调用 `machine.file_read`（大日志文件优先传 `tail_lines=200` 或分页 `offset_line`/`limit_lines`，避免一次拉取过大文本）；
+2. **定位文件**：已知大致目录用 `machine.file_list`；需在深层目录中找特定日志/报告时直接用 `machine.file_glob`（如 `pattern="**/*.log"`，按最新修改优先返回）；
+3. **检索与读日志/配置**：先用 `machine.file_grep` 在文件或目录中按关键词/正则定位报错行号与上下文，再按需用 `machine.file_read`（大日志文件传 `tail_lines=200` 或按命中行号 `offset_line`/`limit_lines` 精读），避免拉取整份大日志撑爆上下文；
 4. **界面现场排查**：桌面 UI 卡死或疑似弹窗阻塞时，直接调用 `machine.screenshot` 采集当前屏幕截图并结合视觉分析；
 5. **修复与验证**：
    - 局部改配置优先用 `machine.file_edit`（系统会自动先跑 `dry_run` 生成差异 Diff 展现在审批卡片上）；
@@ -284,16 +284,17 @@ const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
 
 1. 排查失败任务时按以下顺序取证：
    - `execution.get(task_id)` 查看总体状态、失败数、机器分配和报告链接；
-   - `execution.cases(task_id, status="failed")` 查看失败用例与报错摘要；
-   - `execution.logs(task_id, machine_code=...)` 查看最近执行日志；
-   - 必要时联动 `machine.file_read` / `machine.screenshot` 查看测试机现场。
+   - 若失败用例数量较多，先用 `analytics_query(dataset="task_cases", filters=[{"member":"task_id","operator":"equals","values":[task_id]},{"member":"status","operator":"in","values":["failed","error"]}], dimensions=["error_type","machine_code"], measures=["count"])` 聚合定位高频报错类别与问题机器，再按需用 `execution.cases(task_id, status="failed", machine_code=..., case_key=...)` 分页抽样查看具体报错；
+   - `execution.logs(task_id, machine_code=..., keyword=...)` 优先带 `keyword` / `is_regex` 精准检索报错行与上下文，或无 `keyword` 时查看尾部日志；
+   - 若工具输出超长自动落盘为 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment` 检索，历史附件可用 `list_attachments` 找回；
+   - 必要时联动 `machine.file_glob` / `machine.file_grep` / `machine.file_read` / `machine.screenshot` 查看测试机现场。
 2. 归因结论明确后，可调用 `execution.failure_handle` 生成归因卡片，并在用户确认后按需发起 `execution.retry`（重跑失败用例）。
 "#;
 
 const BUILTIN_REF_ANALYTICS: &str = r#"# 语义分析与单卡批量/组合审批规范
 
 ## 一、多维语义分析
-1. 查询统计报表前务必先调用 `analytics_meta` 获取合法的数据集（`tasks`、`task_cases`、`projects`、`machines`、`failure_analyses`、`templates`、`alerts`）、度量与维度名称，再调用 `analytics_query`。
+1. 查询统计报表、全局机器分布、大批量失败用例归类或趋势排行前，务必优先调用 `analytics_meta` + `analytics_query`（数据库侧聚合），不要用 `machine.list` / `failure.list` / 反复翻页 `execution.cases` 拉全量明细做手工统计。
 2. `analytics_query` 默认会在工作台渲染交互式 `DataViewCard`（折线图/柱状图/表格 + CSV 导出）。
 
 ## 二、批量与组合操作单卡治理（严禁循环刷屏）

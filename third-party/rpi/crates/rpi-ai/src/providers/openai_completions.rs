@@ -765,8 +765,8 @@ impl StreamState {
     /// Emit whatever text/thinking is batched. Called at every channel boundary
     /// so no delta is ever dropped or reordered.
     async fn flush_pending(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
-        self.flush_text(producer).await;
         self.flush_thinking(producer).await;
+        self.flush_text(producer).await;
     }
 
     async fn flush_text(&mut self, producer: &mut AssistantMessageEventStreamProducer) {
@@ -847,13 +847,10 @@ impl StreamState {
             }
         }
         let delta = choice.get("delta").unwrap_or(&Value::Null);
-        if let Some(text) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.push_text(producer, text).await;
-        }
+        // Always emit reasoning before content when a single SSE chunk carries
+        // both (for example at a `</think>` boundary or with multi-token
+        // speculative decoding), otherwise the first content tokens would be
+        // flushed ahead of the trailing reasoning and split the visible reply.
         let thinking = delta
             .get("reasoning_content")
             .or_else(|| delta.get("reasoning"))
@@ -862,6 +859,13 @@ impl StreamState {
             .filter(|s| !s.is_empty());
         if let Some(thinking) = thinking {
             self.push_thinking(producer, thinking).await;
+        }
+        if let Some(text) = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.push_text(producer, text).await;
         }
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for tool in tool_calls {
@@ -1382,6 +1386,63 @@ mod tests {
             delta_at < thinking_at,
             "buffered text must be emitted before the first thinking event"
         );
+    }
+
+    #[tokio::test]
+    async fn same_chunk_emits_reasoning_before_content() {
+        let model = model();
+        let (mut producer, mut stream) = create_assistant_message_event_stream();
+        let mut state = StreamState::new(&model);
+        state.start(&mut producer).await;
+
+        state
+            .apply_chunk(&mut producer, &thinking_chunk("先分析"))
+            .await;
+        let combined = json!({
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "尾段思考",
+                    "content": "复"
+                },
+                "finish_reason": null
+            }]
+        });
+        state.apply_chunk(&mut producer, &combined).await;
+        state
+            .apply_chunk(&mut producer, &text_chunk("现结果"))
+            .await;
+        state.apply_chunk(&mut producer, &stop_chunk()).await;
+        state.finish(&mut producer, &model).await;
+
+        let events = drain(&mut stream).await;
+        let last_thinking_idx = events
+            .iter()
+            .rposition(|e| matches!(e, AssistantMessageEvent::ThinkingDelta { .. }))
+            .expect("thinking deltas emitted");
+        let first_text_idx = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    AssistantMessageEvent::TextStart { .. }
+                        | AssistantMessageEvent::TextDelta { .. }
+                )
+            })
+            .expect("text events emitted");
+        assert!(
+            last_thinking_idx < first_text_idx,
+            "all thinking deltas from a combined chunk must precede text events"
+        );
+
+        let thinking_joined: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking_joined, "先分析尾段思考");
+        assert_eq!(text_deltas(&events).join(""), "复现结果");
     }
 
     #[tokio::test]

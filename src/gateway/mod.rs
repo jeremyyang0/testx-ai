@@ -30,7 +30,7 @@ use tokio::sync::Semaphore;
 use crate::crypto::decrypt_secret;
 use crate::domain::{AiModelRecord, UsageLedgerEntry};
 use crate::gateway::presets::{resolve_compat, scrub_request_overrides};
-use crate::gateway::thinking::{normalize_sse_chat_chunk, ThinkingContentParser};
+use crate::gateway::thinking::{normalize_sse_chat_chunk_frames, ThinkingContentParser};
 use crate::gateway::vision::sanitize_chat_messages_vision;
 use crate::store::AiStore;
 
@@ -1028,26 +1028,35 @@ where
                         let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
                         break;
                     }
-                    if let Ok(mut val) = serde_json::from_str::<Value>(&data) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&data) {
                         let (i, o, c) = extract_usage_from_value(&val);
                         if i > 0 || o > 0 {
                             inp_tokens = i;
                             out_tokens = o;
                             cached_tokens = c;
                         }
-                        if is_chat {
-                            normalize_sse_chat_chunk(&mut val, &mut parser);
+                        let frames = if is_chat {
+                            normalize_sse_chat_chunk_frames(val, &mut parser)
+                        } else {
+                            vec![val]
+                        };
+                        let mut closed = false;
+                        for out_val in frames {
+                            let mut frame = String::new();
+                            if !evt.event.is_empty() && evt.event != "message" {
+                                frame.push_str("event: ");
+                                frame.push_str(&evt.event);
+                                frame.push('\n');
+                            }
+                            frame.push_str("data: ");
+                            frame.push_str(&out_val.to_string());
+                            frame.push_str("\n\n");
+                            if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                closed = true;
+                                break;
+                            }
                         }
-                        let mut frame = String::new();
-                        if !evt.event.is_empty() && evt.event != "message" {
-                            frame.push_str("event: ");
-                            frame.push_str(&evt.event);
-                            frame.push('\n');
-                        }
-                        frame.push_str("data: ");
-                        frame.push_str(&val.to_string());
-                        frame.push_str("\n\n");
-                        if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                        if closed {
                             break;
                         }
                     } else {

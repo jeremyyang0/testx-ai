@@ -23,6 +23,7 @@ pub struct ThinkingContentParser {
     state: ParserState,
     pending: String,
     has_thinking: bool,
+    has_emitted_text: bool,
 }
 
 const OPEN_TAG: &str = "<think>";
@@ -35,6 +36,7 @@ impl ThinkingContentParser {
             state: ParserState::Prefix,
             pending: String::new(),
             has_thinking: false,
+            has_emitted_text: false,
         }
     }
 
@@ -43,6 +45,20 @@ impl ThinkingContentParser {
         if self.state == ParserState::Prefix {
             self.state = ParserState::Text;
         }
+    }
+
+    pub fn mark_text_emitted(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.has_emitted_text = true;
+        }
+    }
+
+    pub fn has_emitted_text(&self) -> bool {
+        self.has_emitted_text
+    }
+
+    pub fn has_thinking(&self) -> bool {
+        self.has_thinking
     }
 
     fn emit_thinking(&mut self, mut content: String) -> Vec<(ContentKind, String)> {
@@ -150,23 +166,30 @@ pub fn normalize_sse_chat_chunk(chunk_json: &mut Value, parser: &mut ThinkingCon
     // 统一 delta.thinking -> delta.reasoning_content
     if let Some(thinking_val) = delta.remove("thinking") {
         if let Some(s) = thinking_val.as_str() {
-            if !s.is_empty() {
+            if !s.is_empty() && (!s.trim().is_empty() || (parser.has_thinking() && !parser.has_emitted_text())) {
                 parser.use_structured_reasoning();
                 append_delta_field(delta, "reasoning_content", s);
             }
         }
     }
 
-    // 检测到已有结构化 reasoning_content / reasoning / reasoning_text 时关闭 prefill 猜测
-    let has_structured = ["reasoning_content", "reasoning", "reasoning_text"]
-        .iter()
-        .any(|k| {
-            delta
-                .get(*k)
-                .and_then(Value::as_str)
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
-        });
+    // 检测到已有结构化 reasoning_content / reasoning / reasoning_text 时关闭 prefill 猜测，
+    // 若正文已开始输出且当前帧仅携带纯空白思考增量（如尾随 "\n"），直接丢弃避免割裂前端正文块。
+    let mut has_structured = false;
+    for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let Some(val_str) = delta.get(key).and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if val_str.is_empty() {
+            continue;
+        }
+        if val_str.trim().is_empty() && (parser.has_emitted_text() || !parser.has_thinking()) {
+            delta.remove(key);
+            continue;
+        }
+        has_structured = true;
+        parser.has_thinking = true;
+    }
     if has_structured {
         parser.use_structured_reasoning();
     }
@@ -207,9 +230,85 @@ pub fn normalize_sse_chat_chunk(chunk_json: &mut Value, parser: &mut ThinkingCon
         if extracted_text.is_empty() {
             delta.remove("content");
         } else {
+            parser.mark_text_emitted(&extracted_text);
             delta.insert("content".to_string(), json!(extracted_text));
         }
     }
+}
+
+/// 在 `normalize_sse_chat_chunk` 基础上，若归一化后的同一帧同时携带思考字段与正文/工具调用，
+/// 显式拆分为「先思考帧、后正文帧」两条有序 SSE 帧，确保任意下游 OpenAI 客户端均按先思考后正文消费。
+pub fn normalize_sse_chat_chunk_frames(
+    mut chunk_json: Value,
+    parser: &mut ThinkingContentParser,
+) -> Vec<Value> {
+    normalize_sse_chat_chunk(&mut chunk_json, parser);
+
+    let (has_reasoning, has_content_or_tools) = chunk_json
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|first| first.get("delta"))
+        .and_then(Value::as_object)
+        .map(|delta| {
+            let r = ["reasoning_content", "reasoning", "reasoning_text"]
+                .iter()
+                .any(|k| {
+                    delta
+                        .get(*k)
+                        .and_then(Value::as_str)
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                });
+            let c = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+                || delta
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+            (r, c)
+        })
+        .unwrap_or((false, false));
+
+    if !(has_reasoning && has_content_or_tools) {
+        return vec![chunk_json];
+    }
+
+    let mut thinking_frame = chunk_json.clone();
+    if let Some(obj) = thinking_frame.as_object_mut() {
+        obj.remove("usage");
+    }
+    if let Some(first) = thinking_frame
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .and_then(|c| c.first_mut())
+        .and_then(Value::as_object_mut)
+    {
+        first.insert("finish_reason".to_string(), Value::Null);
+        first.remove("usage");
+        if let Some(delta) = first.get_mut("delta").and_then(Value::as_object_mut) {
+            delta.remove("content");
+            delta.remove("tool_calls");
+        }
+    }
+
+    if let Some(delta) = chunk_json
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .and_then(|c| c.first_mut())
+        .and_then(|first| first.get_mut("delta"))
+        .and_then(Value::as_object_mut)
+    {
+        delta.remove("reasoning_content");
+        delta.remove("reasoning");
+        delta.remove("reasoning_text");
+    }
+
+    vec![thinking_frame, chunk_json]
 }
 
 fn append_delta_field(delta: &mut Map<String, Value>, key: &str, extra: &str) {
@@ -271,5 +370,64 @@ mod tests {
         normalize_sse_chat_chunk(&mut chunk, &mut p);
         assert_eq!(chunk["choices"][0]["delta"]["reasoning_content"], json!("先看报错"));
         assert!(chunk["choices"][0]["delta"].get("thinking").is_none());
+    }
+
+    #[test]
+    fn splits_combined_reasoning_and_content_into_ordered_frames() {
+        let mut p = ThinkingContentParser::new(false);
+        let frames = normalize_sse_chat_chunk_frames(
+            json!({
+                "id": "chatcmpl-1",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": "<think>最后一步</think>复" },
+                    "finish_reason": null
+                }]
+            }),
+            &mut p,
+        );
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["choices"][0]["delta"]["reasoning_content"], json!("最后一步"));
+        assert!(frames[0]["choices"][0]["delta"].get("content").is_none());
+        assert_eq!(frames[1]["choices"][0]["delta"]["content"], json!("复"));
+        assert!(frames[1]["choices"][0]["delta"].get("reasoning_content").is_none());
+
+        // Upstream structured chunk containing both fields is also split cleanly
+        let mut p2 = ThinkingContentParser::new(false);
+        let frames2 = normalize_sse_chat_chunk_frames(
+            json!({
+                "id": "chatcmpl-2",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "reasoning_content": "尾段", "content": "根" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            }),
+            &mut p2,
+        );
+        assert_eq!(frames2.len(), 2);
+        assert_eq!(frames2[0]["choices"][0]["delta"]["reasoning_content"], json!("尾段"));
+        assert!(frames2[0]["choices"][0]["finish_reason"].is_null());
+        assert!(frames2[0].get("usage").is_none());
+        assert_eq!(frames2[1]["choices"][0]["delta"]["content"], json!("根"));
+        assert_eq!(frames2[1]["choices"][0]["finish_reason"], json!("stop"));
+        assert!(frames2[1].get("usage").is_some());
+    }
+
+    #[test]
+    fn drops_whitespace_only_reasoning_after_text_started() {
+        let mut p = ThinkingContentParser::new(false);
+        let f1 = normalize_sse_chat_chunk_frames(
+            json!({ "choices": [{ "index": 0, "delta": { "content": "复" }, "finish_reason": null }] }),
+            &mut p,
+        );
+        assert_eq!(f1[0]["choices"][0]["delta"]["content"], json!("复"));
+
+        let f2 = normalize_sse_chat_chunk_frames(
+            json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": "\n" }, "finish_reason": null }] }),
+            &mut p,
+        );
+        assert!(f2[0]["choices"][0]["delta"].get("reasoning_content").is_none());
     }
 }

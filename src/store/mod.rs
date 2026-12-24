@@ -41,6 +41,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0005_kb_documents_pagination_idx.sql",
         include_str!("../../migrations/0005_kb_documents_pagination_idx.sql"),
     ),
+    (
+        "0006_raise_agent_tool_limits.sql",
+        include_str!("../../migrations/0006_raise_agent_tool_limits.sql"),
+    ),
 ];
 
 #[async_trait]

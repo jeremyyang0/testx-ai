@@ -157,6 +157,11 @@ pub struct WorkspaceAgentConfig {
     pub updated_at: DateTime<Utc>,
 }
 
+pub const DEFAULT_MAX_TOOL_TURNS: i32 = 500;
+pub const MAX_TOOL_TURNS_UPPER: i32 = 500;
+pub const DEFAULT_TOOL_TIMEOUT_SECS: i32 = 3600;
+pub const MAX_TOOL_TIMEOUT_SECS_UPPER: i32 = 3600;
+
 impl Default for WorkspaceAgentConfig {
     fn default() -> Self {
         Self {
@@ -166,8 +171,8 @@ impl Default for WorkspaceAgentConfig {
             system_prompt: String::new(),
             thinking_level: "medium".to_string(),
             default_permission_mode: default_permission_mode(),
-            max_tool_turns: 24,
-            tool_timeout_secs: 90,
+            max_tool_turns: DEFAULT_MAX_TOOL_TURNS,
+            tool_timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
             allow_user_mcp: true,
             allow_user_skills: true,
             mcp_allowed_hosts: Vec::new(),

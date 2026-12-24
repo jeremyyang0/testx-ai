@@ -148,7 +148,7 @@ impl RemoteMcpClient {
         let resp = self
             .http
             .post(url)
-            .timeout(Duration::from_secs(timeout_secs.clamp(5, 120)))
+            .timeout(Duration::from_secs(timeout_secs.clamp(5, 3600)))
             .headers(headers)
             .json(&payload)
             .send()
@@ -318,7 +318,7 @@ impl RemoteMcpClient {
                     &srv.name,
                     &srv.url,
                     &headers,
-                    srv.timeout_secs.max(10) as u64,
+                    srv.timeout_secs.clamp(5, 60) as u64,
                 )
                 .await;
             if !probe.ok {
@@ -335,7 +335,7 @@ impl RemoteMcpClient {
                     server_id: srv.id.clone(),
                     server_url: srv.url.clone(),
                     headers: headers.clone(),
-                    timeout_secs: srv.timeout_secs.max(10) as u64,
+                    timeout_secs: srv.timeout_secs.clamp(5, 3600) as u64,
                     remote_name: t.name,
                     label: format!("MCP {} / {}", srv.name, tool_name),
                     schema: Tool {

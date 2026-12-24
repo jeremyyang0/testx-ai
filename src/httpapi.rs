@@ -589,6 +589,8 @@ async fn admin_save_agent(
     Json(mut cfg): Json<WorkspaceAgentConfig>,
 ) -> ApiResult<Json<WorkspaceAgentConfig>> {
     cfg.default_permission_mode = normalize_permission_mode(&cfg.default_permission_mode);
+    cfg.max_tool_turns = cfg.max_tool_turns.clamp(1, MAX_TOOL_TURNS_UPPER);
+    cfg.tool_timeout_secs = cfg.tool_timeout_secs.clamp(10, MAX_TOOL_TIMEOUT_SECS_UPPER);
     let saved = state
         .store
         .save_agent_config(cfg)
@@ -801,7 +803,7 @@ async fn admin_upsert_mcp(
             headers_ciphertext: ct,
             headers_nonce: nonce,
             header_keys: keys,
-            timeout_secs: req.timeout_secs.clamp(5, 120),
+            timeout_secs: req.timeout_secs.clamp(5, MAX_TOOL_TIMEOUT_SECS_UPPER),
             is_enabled: req.is_enabled,
             scope: "global".into(),
             created_at: Utc::now(),
@@ -830,7 +832,7 @@ async fn admin_update_mcp(
     existing.headers_ciphertext = ct;
     existing.headers_nonce = nonce;
     existing.header_keys = keys;
-    existing.timeout_secs = req.timeout_secs.clamp(5, 120);
+    existing.timeout_secs = req.timeout_secs.clamp(5, MAX_TOOL_TIMEOUT_SECS_UPPER);
     existing.is_enabled = req.is_enabled;
     let saved = state
         .store
@@ -1839,7 +1841,7 @@ async fn ws_upsert_user_mcp(
             headers_ciphertext: ct,
             headers_nonce: nonce,
             header_keys: keys,
-            timeout_secs: req.timeout_secs.clamp(5, 120),
+            timeout_secs: req.timeout_secs.clamp(5, MAX_TOOL_TIMEOUT_SECS_UPPER),
             is_enabled: req.is_enabled,
             scope: "user".into(),
             created_at: Utc::now(),
@@ -1874,7 +1876,7 @@ async fn ws_update_user_mcp(
     existing.headers_ciphertext = ct;
     existing.headers_nonce = nonce;
     existing.header_keys = keys;
-    existing.timeout_secs = req.timeout_secs.clamp(5, 120);
+    existing.timeout_secs = req.timeout_secs.clamp(5, MAX_TOOL_TIMEOUT_SECS_UPPER);
     existing.is_enabled = req.is_enabled;
     let saved = state
         .store

@@ -516,6 +516,10 @@ pub struct AgentHarnessOptions {
     // would not be equivalent to pi's `beforeRequest`, which runs before every
     // provider call). `None` (default) = no hooks; the harness code path stays
     // uniform via `NoopProviderHooks`.
+    /// Optional run-level turn ceiling (number of LLM turns in a single run).
+    /// When `Some(limit)`, overrides `RPI_MAX_TURNS_PER_RUN` via `RunBudget::new(limit)`.
+    pub max_turns: Option<u32>,
+
     pub provider_hooks: Option<Arc<dyn ProviderHooks>>,
 }
 
@@ -563,6 +567,7 @@ impl Default for AgentHarnessOptions {
             after_tool_call: None,
             transform_context: None,
             entry_transforms: Vec::new(),
+            max_turns: None,
             provider_hooks: None,
         }
     }

@@ -1296,7 +1296,7 @@ impl AgentHarness {
             unsaved_messages: Arc::new(Mutex::new(Vec::new())),
             child_scope,
             is_child: false,
-            max_turns: None,
+            max_turns: options.max_turns,
             stop_round: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         if options.allow_existing_session {

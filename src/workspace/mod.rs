@@ -10,7 +10,7 @@
 pub mod budget;
 pub mod tools;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -21,6 +21,8 @@ use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rpi_agent::events::{AgentEmitter, AgentEvent};
 use rpi_agent::message::AgentMessage;
+use rpi_agent::types::{AgentToolResult, TextContentOrImage};
+use rpi_agent::AgentTool;
 use rpi_ai::model::{
     MaxTokensField, OpenaiCompletionsCompat, OpenaiResponsesCompat, OpenaiThinkingFormat,
     StreamingProtocolCompat,
@@ -42,13 +44,14 @@ use rpi_harness::session::types::{Entry, ForkOptions, SessionStorage};
 use rpi_harness::types::{AgentHarnessOptions, CompactionSettings, HarnessTool, ToolReplay};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::sync::{broadcast, oneshot, Mutex, Semaphore};
 use uuid::Uuid;
 
 use crate::attachments::AttachmentService;
 use crate::domain::{
     normalize_default_thinking_level, normalize_permission_mode, normalize_thinking_levels,
-    AiModelRecord, AiSessionRecord, RequestIdentity,
+    AiModelRecord, AiSessionRecord, RequestIdentity, MAX_TOOL_TIMEOUT_SECS_UPPER,
+    MAX_TOOL_TURNS_UPPER,
 };
 use crate::gateway::presets::resolve_compat;
 use crate::gateway::vision::compress_image_bytes;
@@ -63,10 +66,12 @@ use crate::workspace::tools::{
     AnalyticsMetaTool, AnalyticsQueryTool, AskUserTool, CapabilityDescribeTool,
     CapabilityInvokeTool, CapabilitySearchTool, GrepAttachmentTool, KnowledgeCatalogTool,
     KnowledgeReadDocumentTool, KnowledgeReadImageTool, KnowledgeSearchTool, ListAttachmentsTool,
-    LoadSkillTool, QueryAttachmentJsonTool, ReadAttachmentTool, ToolRuntimeContext,
+    LoadSkillTool, QueryAttachmentJsonTool, ReadAttachmentTool, SubagentTool, TimeoutAgentTool,
+    ToolRuntimeContext,
 };
 
-const RING_BUFFER_CAPACITY: usize = 512;
+const RING_BUFFER_CAPACITY: usize = 4096;
+const TOOL_PREVIEW_MAX_CHARS: usize = 6000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamEvent {
@@ -92,7 +97,7 @@ pub struct SessionHub {
 
 impl SessionHub {
     fn new() -> Self {
-        let (tx, _) = broadcast::channel(256);
+        let (tx, _) = broadcast::channel(1024);
         Self {
             seq: AtomicU64::new(0),
             run_start_seq: AtomicU64::new(0),
@@ -195,6 +200,25 @@ impl SessionHub {
     }
 }
 
+fn extract_tool_result_preview(result: &AgentToolResult, max_chars: usize) -> String {
+    let mut text = result
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            TextContentOrImage::Text(t) => Some(t.text.as_str()),
+            TextContentOrImage::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() && !result.details.is_null() {
+        let cleaned = budget::strip_internal_details(&result.details);
+        if !cleaned.is_null() {
+            text = serde_json::to_string_pretty(&cleaned).unwrap_or_default();
+        }
+    }
+    text.chars().take(max_chars).collect()
+}
+
 struct HubEmitter {
     hub: Arc<SessionHub>,
 }
@@ -248,18 +272,38 @@ impl HubEmitter {
                     }),
                 );
             }
+            AgentEvent::ToolExecutionUpdate {
+                tool_call_id,
+                tool_name,
+                partial_result,
+                ..
+            } => {
+                let preview = extract_tool_result_preview(partial_result, TOOL_PREVIEW_MAX_CHARS);
+                if !preview.is_empty() {
+                    self.hub.emit(
+                        "tool_update",
+                        json!({
+                            "tool_call_id": tool_call_id,
+                            "tool_name": tool_name,
+                            "preview": preview,
+                        }),
+                    );
+                }
+            }
             AgentEvent::ToolExecutionEnd {
                 tool_call_id,
                 tool_name,
+                result,
                 is_error,
-                ..
             } => {
+                let preview = extract_tool_result_preview(result, TOOL_PREVIEW_MAX_CHARS);
                 self.hub.emit(
                     "tool_end",
                     json!({
                         "tool_call_id": tool_call_id,
                         "tool_name": tool_name,
                         "is_error": is_error,
+                        "preview": preview,
                     }),
                 );
             }
@@ -672,6 +716,7 @@ impl WorkspaceOrchestrator {
         let emit_cb: tools::EventCallback = Arc::new(move |ev, data| {
             hub_for_tools.emit(ev, data);
         });
+        let parent_harness_slot = Arc::new(StdMutex::new(None));
         let tool_ctx = ToolRuntimeContext {
             session_id: session_rec.id.clone(),
             user_id: ident.user_id.clone(),
@@ -685,39 +730,63 @@ impl WorkspaceOrchestrator {
             active_skills: active_skills.clone(),
             emit_event: emit_cb,
             pending_ui: Arc::clone(&hub.pending_ui),
+            parent_harness: Arc::clone(&parent_harness_slot),
+            readonly_child_scopes: Arc::new(StdMutex::new(HashSet::new())),
+            subagent_semaphore: Arc::new(Semaphore::new(4)),
+        };
+
+        let max_tool_turns = agent_cfg.max_tool_turns.clamp(1, MAX_TOOL_TURNS_UPPER) as u32;
+        let tool_timeout = Duration::from_secs(
+            agent_cfg
+                .tool_timeout_secs
+                .clamp(10, MAX_TOOL_TIMEOUT_SECS_UPPER) as u64,
+        );
+        let timed = |tool: Arc<dyn AgentTool>| -> Arc<dyn AgentTool> {
+            Arc::new(TimeoutAgentTool::new(tool, tool_timeout))
         };
 
         let mut harness_tools: Vec<HarnessTool> = vec![
-            HarnessTool::new(Arc::new(CapabilitySearchTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(CapabilitySearchTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(CapabilityDescribeTool::new(tool_ctx.clone())))
-                .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(CapabilityInvokeTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(CapabilityDescribeTool::new(
+                tool_ctx.clone(),
+            ))))
+            .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(CapabilityInvokeTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Never),
-            HarnessTool::new(Arc::new(AnalyticsMetaTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(AnalyticsMetaTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(AnalyticsQueryTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(AnalyticsQueryTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
+            // ask_user 等待人工交互回复，不施加工具执行超时
             HarnessTool::new(Arc::new(AskUserTool::new(tool_ctx.clone())))
                 .with_replay(ToolReplay::Never),
-            HarnessTool::new(Arc::new(LoadSkillTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(LoadSkillTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(ListAttachmentsTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(ListAttachmentsTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(GrepAttachmentTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(GrepAttachmentTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(QueryAttachmentJsonTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(QueryAttachmentJsonTool::new(
+                tool_ctx.clone(),
+            ))))
+            .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(ReadAttachmentTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(ReadAttachmentTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(KnowledgeCatalogTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(KnowledgeCatalogTool::new(tool_ctx.clone())))
+            HarnessTool::new(timed(Arc::new(KnowledgeSearchTool::new(tool_ctx.clone()))))
                 .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(KnowledgeSearchTool::new(tool_ctx.clone())))
-                .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(KnowledgeReadDocumentTool::new(tool_ctx.clone())))
-                .with_replay(ToolReplay::Safe),
-            HarnessTool::new(Arc::new(KnowledgeReadImageTool::new(tool_ctx.clone())))
-                .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(KnowledgeReadDocumentTool::new(
+                tool_ctx.clone(),
+            ))))
+            .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(KnowledgeReadImageTool::new(
+                tool_ctx.clone(),
+            ))))
+            .with_replay(ToolReplay::Safe),
+            HarnessTool::new(timed(Arc::new(SubagentTool::new(tool_ctx.clone()))))
+                .with_replay(ToolReplay::Never),
         ];
 
         // 加载已启用的远程 Streamable HTTP MCP 工具（失败自动跳过，不影响主流程）
@@ -734,7 +803,7 @@ impl WorkspaceOrchestrator {
             )
             .await;
         for t in mcp_tools {
-            harness_tools.push(HarnessTool::new(t).with_replay(ToolReplay::Never));
+            harness_tools.push(HarnessTool::new(timed(t)).with_replay(ToolReplay::Never));
         }
 
         let active_tool_names: Vec<String> = harness_tools
@@ -742,7 +811,7 @@ impl WorkspaceOrchestrator {
             .map(|t| t.tool.schema().name.clone())
             .collect();
 
-        // 4. 构造 AgentHarness（注入 `platform_action` 投影器、自适应压缩阈值与实时 HubEmitter）
+        // 4. 构造 AgentHarness（注入 `platform_action` 投影器、自适应压缩阈值、单轮步数上限与实时 HubEmitter）
         let mut opts = AgentHarnessOptions::default();
         opts.compaction = build_compaction_settings(rpi_model.context_window);
         opts.model = rpi_model;
@@ -753,6 +822,7 @@ impl WorkspaceOrchestrator {
         opts.models = vec![provider];
         opts.tools = harness_tools;
         opts.active_tool_names = active_tool_names;
+        opts.max_turns = Some(max_tool_turns);
         opts.agent_emitter = Some(Arc::new(HubEmitter {
             hub: Arc::clone(&hub),
         }));
@@ -761,6 +831,9 @@ impl WorkspaceOrchestrator {
         let harness = AgentHarness::create(opts)
             .await
             .map_err(|e| format!("创建 AgentHarness 失败: {e}"))?;
+        *parent_harness_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(harness.downgrade());
         *hub.active_harness.lock().await = Some(harness.clone());
 
         // 5. 组装用户输入：文本 + `<testx-page-context>` + `<testx-knowledge-scope>` + `<testx-context-mentions>` + 附件
@@ -1428,7 +1501,7 @@ fn build_system_prompt(
     permission_mode: &str,
 ) -> String {
     let permission_rule = if permission_mode == "bypass" {
-        "2. 当前会话处于 **Bypass（免审批全自动）模式**：只读诊断与所有写操作/远程 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、批量/组合操作等）都会在调用 `capability_invoke` 时立即执行并返回真实结果，无需等待用户手动确认。请严谨核对参数并基于真实返回结果汇报；\n"
+        "2. 当前会话处于 **Bypass（免审批全自动）模式**：只读诊断与所有写操作/远程 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、批量/组合操作等）都会在调用 `capability_invoke` 时**直接作为工具执行并返回真实结果，不会生成审批卡片**，也无需等待用户手动确认。请严谨核对参数并基于真实返回结果汇报；\n"
     } else {
         "2. 当前会话处于 **Request Review（审批保护）模式**：测试机只读诊断（`machine.file_list`、`machine.file_glob`、`machine.file_grep`、`machine.file_read`、`machine.screenshot`）直接免审批执行，写操作与远程命令（`machine.exec`、`machine.file_write`、`machine.file_edit`）自动生成审批卡片，用户确认前绝不宣称已执行；\n"
     };
@@ -1439,9 +1512,11 @@ fn build_system_prompt(
          1. 涉及平台查询与操作前先使用 `capability_search` / `capability_describe` 确认命令、参数与 `batchable` 属性；\n\
          {}\
          3. 批量与组合操作规范：对多个对象执行同一 `batchable=true` 写能力时，严禁循环多次调用刷出多张卡片，必须一次调用 `capability_invoke` 传入 `command_id` + `items`（共用修改放 `values`，未改字段自动保留各对象原值）；组合多个不同 `batchable=true` 写能力（无新建 ID 依赖）时传 `steps` 合并为 1 张组合卡片；仅 `batchable=false` 能力（如 `project.delete`、`machine.exec`、`machine.file_write`、`machine.file_edit`）单独调用；\n\
-         4. 统计分析与上下文节制规范：全局统计、聚合分布、失败排行、用例按错误类型/机器归类等优先调用 `analytics_meta` + `analytics_query`（数据库侧聚合）；调用 `machine.list` / `failure.list` / `execution.cases` / `project.list` 等列表能力时务必按需传过滤条件（`keyword`、`status`、`project_id`、`machine_code` 等）避免无谓翻页；排查任务长日志或测试机大目录/大日志时优先使用 `execution.logs(keyword=...)`、`machine.file_glob` 与 `machine.file_grep` 先定位再读片段；若工具返回提示超长并给出 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment`（关键词/正则检索）精准提取，必要时用 `read_attachment` 精读目标行段，历史 `attachment_id` 被折叠或压缩后可用 `list_attachments` 找回；\n\
-         5. 平台对象引用规范：若用户消息包含 `<testx-context-mentions>`，表示用户通过 `@` 明确指定了平台对象（项目 `project`、任务 `task`、测试机 `machine`、任务模板 `template`、测试框架 `framework`、超融合集群 `hci_cluster` 等），请直接基于其中提供的精确 `id` / `machine_code` / `framework_name` 等字段调用平台工具查询或操作，不要猜测或重复模糊检索；\n\
-         6. 回答简洁、结构清晰，使用中文并给出可验证的依据。\n\
+         4. 任务用例排查与框架命令复现规范：当用户要求排查或复现某个任务的失败/异常用例时，务必先调用 `execution.get(task_id)` 获取该任务的**关联项目工作目录（`project.workspace_subdir`）**、**实际执行机器（`allocations`）**、**对应超融合机器模板（`machine_templates`，含源模板机与克隆机列表）**以及**合并项目覆写后的框架实际运行命令（`framework_execution`，含 `resolved_commands[].run_command`、`run_shell`、`workdir`、`env`/`run_env`、`retry_config`）**（如需单独查看某框架执行配方也可调 `framework.get`）；在测试机上通过 `machine.exec` 复现或调试特定用例时，**必须使用 `framework_execution` 中该框架对应的实际运行命令、Shell、工作目录、环境变量与任务参数**（并结合 `retry_config.target_param` 或该框架原生的单用例筛选参数定向执行目标用例），切勿脱离框架配方自行臆造不匹配的命令；选机优先使用任务原执行机或 `machine_templates` / 项目下在线空闲（`online` + `idle`）的测试机，避免干扰正在运行任务的 `busy` 机器或误改模板源机；**严禁在分析/排查任务问题时擅自重跑整个任务（禁止调用 `execution.retry(mode=\"full\")`、省略 `mode` 的 `execution.retry`、`template.run` 或新建全量任务 `execution.create`），除非用户明确要求重跑整个任务或发起新任务**；\n\
+         5. 复杂任务子 Agent（`subagent`）协作规范：面对复杂多维排查与分析任务（例如：跨多台测试机并行排障、多类失败用例分头归因、长日志/大附件深挖与知识库查证并行、或多条用例并行复现，或中间检索数据量过大可能撑爆主上下文时），允许并鼓励使用 `subagent` 工具派遣独立子 Agent（可在同一轮并行调用多个 `subagent`）；每个子 Agent 拥有独立上下文窗口，仅向主 Agent 返回精炼结论；纯调研/日志分析/代码与文档核查优先使用 `mode=\"readonly\"`，在 Bypass 模式下需并行在测试机上执行复现命令时可使用 `mode=\"full\"`；派发时务必在 `task`/`context` 中提供完整实体 ID 与框架运行命令；\n\
+         6. 统计分析与上下文节制规范：全局统计、聚合分布、失败排行、用例按错误类型/机器归类等优先调用 `analytics_meta` + `analytics_query`（数据库侧聚合）；调用 `analytics_query` 时默认 `show_to_user=false` 不展示图表，**仅当用户明确要求展示图表、画图或查看可视化报表时才传 `show_to_user=true`**；调用 `machine.list` / `failure.list` / `execution.cases` / `project.list` 等列表能力时务必按需传过滤条件（`keyword`、`status`、`project_id`、`machine_code` 等）避免无谓翻页；排查任务长日志或测试机大目录/大日志时优先使用 `execution.logs(keyword=...)`、`machine.file_glob` 与 `machine.file_grep` 先定位再读片段；若工具返回提示超长并给出 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment`（关键词/正则检索）精准提取，必要时用 `read_attachment` 精读目标行段，历史 `attachment_id` 被折叠或压缩后可用 `list_attachments` 找回；\n\
+         7. 平台对象引用规范：若用户消息包含 `<testx-context-mentions>`，表示用户通过 `@` 明确指定了平台对象（项目 `project`、任务 `task`、测试机 `machine`、任务模板 `template`、测试框架 `framework`、超融合集群 `hci_cluster` 等），请直接基于其中提供的精确 `id` / `machine_code` / `framework_name` 等字段调用平台工具查询或操作，不要猜测或重复模糊检索；\n\
+         8. 回答简洁、结构清晰，使用中文并给出可验证的依据。\n\
          \n\
          ## 知识库渐进式检索与证据规范\n\
          当任务需要查证产品文档、规范手册、历史经验、内部资料，或用户消息带有 `<testx-knowledge-scope>` 时，严格遵守以下工作流（若用户仅针对聊天中上传的截图/附件提问、闲聊或仅做平台实时状态操作，则无需无谓检索知识库）：\n\
@@ -1916,7 +1991,7 @@ fn entry_to_display_message(entry: &Entry, session_id: &str) -> Option<Value> {
                     "tool_call_id": tr.tool_call_id,
                     "tool_name": tr.tool_name,
                     "is_error": tr.is_error,
-                    "text": txt.chars().take(2000).collect::<String>(),
+                    "text": txt.chars().take(TOOL_PREVIEW_MAX_CHARS).collect::<String>(),
                     "details": tr.details.as_ref().map(budget::strip_internal_details),
                     "timestamp": m.base.timestamp,
                 }))
@@ -2026,5 +2101,47 @@ mod tests {
         let s8k = build_compaction_settings(8_192);
         assert_eq!(s8k.reserve_tokens, 4_096);
         assert!(s8k.keep_recent_tokens <= 2_730);
+    }
+
+    #[test]
+    fn hub_emitter_includes_preview_in_tool_end_and_update() {
+        let hub = Arc::new(SessionHub::new());
+        hub.running.store(true, Ordering::SeqCst);
+        hub.begin_run();
+        let emitter = HubEmitter {
+            hub: Arc::clone(&hub),
+        };
+
+        let partial = AgentToolResult::text("partial line 1\npartial line 2");
+        emitter.forward(&AgentEvent::ToolExecutionUpdate {
+            tool_call_id: "tc-1".into(),
+            tool_name: "capability_invoke".into(),
+            args: json!({ "command_id": "execution.logs" }),
+            partial_result: Arc::new(partial),
+        });
+
+        let final_res = AgentToolResult::text("final tool output");
+        emitter.forward(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "tc-1".into(),
+            tool_name: "capability_invoke".into(),
+            result: final_res,
+            is_error: false,
+        });
+
+        let (events, _) = hub.subscribe(0);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "tool_update");
+        assert_eq!(events[0].data["preview"], "partial line 1\npartial line 2");
+        assert_eq!(events[1].event, "tool_end");
+        assert_eq!(events[1].data["tool_call_id"], "tc-1");
+        assert_eq!(events[1].data["preview"], "final tool output");
+        assert_eq!(events[1].data["is_error"], false);
+    }
+
+    #[test]
+    fn default_agent_config_uses_500_turns_and_3600s_timeout() {
+        let cfg = crate::domain::WorkspaceAgentConfig::default();
+        assert_eq!(cfg.max_tool_turns, 500);
+        assert_eq!(cfg.tool_timeout_secs, 3600);
     }
 }

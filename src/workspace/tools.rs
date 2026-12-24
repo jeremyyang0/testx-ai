@@ -6,19 +6,27 @@
 //! - `analytics_meta` / `analytics_query`（支持自动推送交互式 `data_view` 图表卡片）；
 //! - `ask_user`（异步 HITL 挂起，等待前端提交 `ui_response` 或 `CancellationToken` 中止）；
 //! - `load_skill`（纯 Markdown 渐进式披露）；
-//! - `list_attachments` / `grep_attachment` / `query_attachment_json` / `read_attachment`（会话上传文件与超长工具输出溢出附件的通配符列举、关键词/正则检索、JSON 结构化查询与分页阅读）。
+//! - `list_attachments` / `grep_attachment` / `query_attachment_json` / `read_attachment`（会话上传文件与超长工具输出溢出附件的通配符列举、关键词/正则检索、JSON 结构化查询与分页阅读）；
+//! - `subagent`（基于 `rpi-harness::AgentHarness::create_independent_run` 的独立上下文子 Agent 委派工具，支持并发、实时进度流与只读/全权限隔离）。
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use rpi_agent::events::{AgentEmitter, AgentEvent};
+use rpi_agent::message::AgentMessage;
 use rpi_agent::types::{AgentToolResult, TextContentOrImage, ToolResultPartial};
 use rpi_agent::{AgentError, AgentTool};
-use rpi_ai::types::{ImageContent, ImageContentType, TextContent, TextContentType, Tool};
+use rpi_ai::types::{Content, ImageContent, ImageContentType, TextContent, TextContentType, Tool};
+use rpi_harness::agent_harness::{AgentLane, HarnessRunOutcome, WeakAgentHarness};
+use rpi_harness::session::memory::{InMemorySessionStorage, SystemClock};
+use rpi_harness::session::session::{DefaultIdGenerator, Session};
+use rpi_harness::session::types::SessionMetadata;
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -33,7 +41,7 @@ use crate::store::AiStore;
 use crate::testx_client::TestXCoreClient;
 use crate::workspace::budget::{
     attach_provider_retention, clip_chars, clip_text_for_llm, finalize_json_for_llm,
-    slim_analytics_query_payload, slim_bypass_confirm_payload, slim_command_describe_payload,
+    finalize_text_for_llm, slim_analytics_query_payload, slim_command_describe_payload,
     slim_command_search_payload, AUTO_EXPIRE_RESULT_THRESHOLD_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS,
     DISCOVERY_TOOL_MAX_CHARS,
 };
@@ -54,6 +62,56 @@ pub struct ToolRuntimeContext {
     pub active_skills: Vec<SkillRecord>,
     pub emit_event: EventCallback,
     pub pending_ui: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pub parent_harness: Arc<StdMutex<Option<WeakAgentHarness>>>,
+    pub readonly_child_scopes: Arc<StdMutex<HashSet<usize>>>,
+    pub subagent_semaphore: Arc<Semaphore>,
+}
+
+/// 为单个工具调用强制施加执行超时，并在超时时级联取消子 `CancellationToken`。
+pub struct TimeoutAgentTool {
+    inner: Arc<dyn AgentTool>,
+    timeout: Duration,
+}
+
+impl TimeoutAgentTool {
+    pub fn new(inner: Arc<dyn AgentTool>, timeout: Duration) -> Self {
+        Self { inner, timeout }
+    }
+}
+
+#[async_trait]
+impl AgentTool for TimeoutAgentTool {
+    fn schema(&self) -> &Tool {
+        self.inner.schema()
+    }
+
+    fn label(&self) -> &str {
+        self.inner.label()
+    }
+
+    async fn execute(
+        &self,
+        tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let child_signal = signal.child_token();
+        let fut = self
+            .inner
+            .execute(tool_call_id, params, child_signal.clone(), on_update);
+        match tokio::time::timeout(self.timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                child_signal.cancel();
+                Err(AgentError::Tool(format!(
+                    "工具 `{}` 执行超时（超过 {} 秒）",
+                    self.inner.schema().name,
+                    self.timeout.as_secs()
+                )))
+            }
+        }
+    }
 }
 
 fn text_result(text: String, details: Value) -> AgentToolResult {
@@ -351,95 +409,6 @@ impl CapabilityInvokeTool {
     }
 }
 
-fn build_bypass_composite_confirm_body(view: &Value) -> Value {
-    let spec = &view["spec"];
-    let mode = spec["mode"].as_str().unwrap_or("");
-    if mode == "batch" {
-        let batch = &spec["batch"];
-        let items: Vec<Value> = batch["items"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|it| {
-                        let valid = it["precheck_error"].is_null()
-                            && it["selected"].as_bool().unwrap_or(true);
-                        let overrides = if batch["batch_mode"].as_str() == Some("per_item") {
-                            let mut m = serde_json::Map::new();
-                            if let Some(ek) = batch["editable_keys"].as_array() {
-                                for k in ek.iter().filter_map(Value::as_str) {
-                                    if let Some(v) = it["values"].get(k) {
-                                        m.insert(k.to_string(), v.clone());
-                                    }
-                                }
-                            }
-                            Value::Object(m)
-                        } else {
-                            it["overrides"].clone()
-                        };
-                        json!({
-                            "item_id": it["item_id"],
-                            "selected": valid,
-                            "overrides": overrides,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        return json!({
-            "values": {
-                "kind": "batch",
-                "common_values": batch["common_values"],
-                "active_patch_keys": batch["active_patch_keys"],
-                "items": items,
-            }
-        });
-    }
-    if mode == "plan" {
-        let steps: Vec<Value> = spec["plan"]["steps"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|st| {
-                        let valid = st["precheck_error"].is_null()
-                            && st["selected"].as_bool().unwrap_or(true);
-                        let mut vals = serde_json::Map::new();
-                        if let Some(tk) = st["touched_keys"].as_array() {
-                            for k in tk.iter().filter_map(Value::as_str) {
-                                if let Some(v) = st["values"].get(k) {
-                                    vals.insert(k.to_string(), v.clone());
-                                }
-                            }
-                        }
-                        json!({
-                            "step_id": st["step_id"],
-                            "selected": valid,
-                            "values": Value::Object(vals),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        return json!({
-            "values": {
-                "kind": "plan",
-                "steps": steps,
-            }
-        });
-    }
-    // 兜底兼容
-    let selected_indices: Vec<usize> = view["previews"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .filter(|(_, item)| item["valid"].as_bool().unwrap_or(true))
-                .map(|(idx, item)| item["index"].as_u64().map(|v| v as usize).unwrap_or(idx))
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({ "selected_indices": selected_indices })
-}
-
 #[async_trait]
 impl AgentTool for CapabilityInvokeTool {
     fn schema(&self) -> &Tool {
@@ -486,9 +455,19 @@ impl AgentTool for CapabilityInvokeTool {
             return Err(AgentError::Tool("未传入 steps 时必须提供 command_id".into()));
         }
 
-        let is_bypass = self.ctx.permission_mode == "bypass";
+        let is_readonly_subagent = rpi_agent::tool_execution_scope::current_scope().is_some_and(
+            |scope| {
+                let ptr = Arc::as_ptr(&scope) as usize;
+                self.ctx
+                    .readonly_child_scopes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&ptr)
+            },
+        );
+        let is_bypass = self.ctx.permission_mode == "bypass" && !is_readonly_subagent;
 
-        // 分支 A：同构批量（items）— 支持只读聚合执行 & 写操作单卡批量审批
+        // 分支 A：同构批量（items）— 只读或 Bypass 模式直接作为工具聚合执行；Request Review 写操作走单卡批量审批
         if let Some(items) = items_opt {
             if items.is_empty() || items.len() > 50 {
                 return Err(AgentError::Tool("items 数量需在 1..=50 之间".into()));
@@ -500,8 +479,20 @@ impl AgentTool for CapabilityInvokeTool {
                 .await
                 .map_err(|(_, m)| AgentError::Tool(m))?;
             let mode = desc["command"]["mode"].as_str().unwrap_or("write");
+            let batchable = desc["command"]["batchable"].as_bool().unwrap_or(false);
 
-            if mode == "read" {
+            if mode != "read" && is_readonly_subagent {
+                return Err(AgentError::Tool(format!(
+                    "当前子 Agent 处于只读模式（mode=readonly），禁止执行写操作 `{cmd_id}`。请改用只读诊断能力或将操作建议汇总返回给主 Agent。"
+                )));
+            }
+
+            if mode == "read" || is_bypass {
+                if mode != "read" && !batchable {
+                    return Err(AgentError::Tool(format!(
+                        "能力 `{cmd_id}` 声明 batchable=false，不支持 items 批量调用，请单独调用"
+                    )));
+                }
                 let mut results = Vec::with_capacity(items.len());
                 let mut images: Vec<ImageContent> = Vec::new();
                 let mut succeeded = 0usize;
@@ -515,19 +506,30 @@ impl AgentTool for CapabilityInvokeTool {
                             merged.insert(k.clone(), v.clone());
                         }
                     }
-                    match self
-                        .ctx
-                        .core_client
-                        .execute_command(
-                            self.ctx.delegated_auth.as_deref(),
-                            &cmd_id,
-                            &Value::Object(merged),
-                        )
-                        .await
-                    {
+                    let merged_val = Value::Object(merged);
+                    let call_res = if mode == "read" {
+                        self.ctx
+                            .core_client
+                            .execute_command(
+                                self.ctx.delegated_auth.as_deref(),
+                                &cmd_id,
+                                &merged_val,
+                            )
+                            .await
+                    } else {
+                        self.ctx
+                            .core_client
+                            .submit_command_form(
+                                self.ctx.delegated_auth.as_deref(),
+                                &cmd_id,
+                                &merged_val,
+                            )
+                            .await
+                    };
+                    match call_res {
                         Ok(res) => {
                             succeeded += 1;
-                            if cmd_id == "machine.screenshot" {
+                            if mode == "read" && cmd_id == "machine.screenshot" {
                                 if let Some((meta, _cap, img)) =
                                     self.handle_screenshot_result(&res).await?
                                 {
@@ -560,8 +562,13 @@ impl AgentTool for CapabilityInvokeTool {
                         }
                     }
                 }
+                let batch_mode = if mode == "read" {
+                    "batch_read"
+                } else {
+                    "batch_write"
+                };
                 let mut summary = json!({
-                    "mode": "batch_read",
+                    "mode": batch_mode,
                     "command_id": cmd_id,
                     "total": items.len(),
                     "succeeded_count": succeeded,
@@ -580,7 +587,8 @@ impl AgentTool for CapabilityInvokeTool {
                 )
                 .await;
                 if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
-                    attach_provider_retention(&mut summary, "read", "batch_read", &cmd_id, 4);
+                    let scope = if mode == "read" { "read" } else { "action" };
+                    attach_provider_retention(&mut summary, scope, batch_mode, &cmd_id, 4);
                 }
                 let mut content = vec![TextContentOrImage::Text(TextContent {
                     kind: TextContentType,
@@ -600,7 +608,7 @@ impl AgentTool for CapabilityInvokeTool {
             }
         }
 
-        // 分支 B：异构多步组合（steps）— 若全部为只读命令则直接批量聚合返回，否则走写操作组合审批卡片
+        // 分支 B：异构多步组合（steps）— 全只读或 Bypass 模式直接作为工具按序执行；Request Review 写操作走组合审批卡片
         if let Some(steps) = steps_opt {
             if steps.is_empty() || steps.len() > 20 {
                 return Err(AgentError::Tool("steps 数量需在 1..=20 之间".into()));
@@ -631,7 +639,13 @@ impl AgentTool for CapabilityInvokeTool {
                 }
             }
 
-            if all_read {
+            if !all_read && is_readonly_subagent {
+                return Err(AgentError::Tool(
+                    "当前子 Agent 处于只读模式（mode=readonly），禁止执行包含写操作的 steps 计划。请仅执行只读步骤或将写操作建议返回给主 Agent。".into(),
+                ));
+            }
+
+            if all_read || is_bypass {
                 let mut results = Vec::with_capacity(steps.len());
                 let mut images: Vec<ImageContent> = Vec::new();
                 let mut succeeded = 0usize;
@@ -643,15 +657,22 @@ impl AgentTool for CapabilityInvokeTool {
                         .or_else(|| step.get("payload"))
                         .cloned()
                         .unwrap_or_else(|| json!({}));
-                    match self
-                        .ctx
-                        .core_client
-                        .execute_command(self.ctx.delegated_auth.as_deref(), scid, &svals)
-                        .await
-                    {
+                    let step_is_read = mode_cache.get(scid).map(String::as_str) == Some("read");
+                    let call_res = if step_is_read {
+                        self.ctx
+                            .core_client
+                            .execute_command(self.ctx.delegated_auth.as_deref(), scid, &svals)
+                            .await
+                    } else {
+                        self.ctx
+                            .core_client
+                            .submit_command_form(self.ctx.delegated_auth.as_deref(), scid, &svals)
+                            .await
+                    };
+                    match call_res {
                         Ok(res) => {
                             succeeded += 1;
-                            if scid == "machine.screenshot" {
+                            if step_is_read && scid == "machine.screenshot" {
                                 if let Some((meta, _cap, img)) =
                                     self.handle_screenshot_result(&res).await?
                                 {
@@ -687,8 +708,9 @@ impl AgentTool for CapabilityInvokeTool {
                         }
                     }
                 }
+                let plan_mode = if all_read { "plan_read" } else { "plan_write" };
                 let mut summary = json!({
-                    "mode": "plan_read",
+                    "mode": plan_mode,
                     "total": steps.len(),
                     "succeeded_count": succeeded,
                     "failed_count": failed,
@@ -700,13 +722,14 @@ impl AgentTool for CapabilityInvokeTool {
                         &self.ctx.user_id,
                         &self.ctx.session_id,
                     )),
-                    "plan_read",
+                    plan_mode,
                     &summary,
                     DEFAULT_TOOL_OUTPUT_MAX_CHARS,
                 )
                 .await;
                 if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
-                    attach_provider_retention(&mut summary, "read", "plan_read", "steps", 4);
+                    let scope = if all_read { "read" } else { "action" };
+                    attach_provider_retention(&mut summary, scope, plan_mode, "steps", 4);
                 }
                 let mut content = vec![TextContentOrImage::Text(TextContent {
                     kind: TextContentType,
@@ -726,7 +749,7 @@ impl AgentTool for CapabilityInvokeTool {
             }
         }
 
-        // 分支 C：同构批量 / 异构组合写计划
+        // 分支 C：同构批量 / 异构组合写计划（仅 Request Review 模式生成待审批卡片）
         if has_steps || has_items {
             let mut draft_req = json!({
                 "session_id": self.ctx.session_id,
@@ -755,48 +778,6 @@ impl AgentTool for CapabilityInvokeTool {
                 .as_str()
                 .unwrap_or("审批计划")
                 .to_string();
-
-            if is_bypass && !audit_id.is_empty() {
-                let confirm_body = build_bypass_composite_confirm_body(&view);
-                let confirmed = self
-                    .ctx
-                    .core_client
-                    .confirm_action_audit(
-                        self.ctx.delegated_auth.as_deref(),
-                        &audit_id,
-                        &confirm_body,
-                    )
-                    .await
-                    .map_err(|(_, m)| AgentError::Tool(m))?;
-                let mut settled = view.clone();
-                if let Some(updated_audit) = confirmed.get("audit") {
-                    settled["audit"] = updated_audit.clone();
-                }
-                if let Some(outcomes) = confirmed.get("outcomes") {
-                    settled["outcomes"] = outcomes.clone();
-                }
-                settled["auto_executed"] = json!(true);
-                (self.ctx.emit_event)("action_card", settled.clone());
-                let slim_out = slim_bypass_confirm_payload(&confirmed);
-                let (out_text, truncated, _) = finalize_json_for_llm(
-                    Some((
-                        self.ctx.attachments.as_ref(),
-                        &self.ctx.user_id,
-                        &self.ctx.session_id,
-                    )),
-                    &format!("bypass_batch_{audit_id}"),
-                    &slim_out,
-                    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
-                )
-                .await;
-                if truncated || out_text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
-                    attach_provider_retention(&mut settled, "action", "bypass_batch", &audit_id, 4);
-                }
-                return Ok(text_result(
-                    format!("Bypass 模式已自动执行批量/组合操作（audit_id={audit_id}，标题：{title}）。结果：\n{out_text}"),
-                    settled,
-                ));
-            }
 
             let total_count = view["spec"]["batch"]["items"]
                 .as_array()
@@ -880,7 +861,40 @@ impl AgentTool for CapabilityInvokeTool {
             return Ok(text_result(text, details));
         }
 
-        // 写命令：request_review 生成待审批草稿卡片；bypass 模式下创建审计并立即自动确认执行
+        // 写命令：只读子 Agent 拦截；Bypass 模式免审批直接作为普通工具执行（不生成审批卡片）；Request Review 模式生成待审批草稿卡片
+        if is_readonly_subagent {
+            return Err(AgentError::Tool(format!(
+                "当前子 Agent 处于只读模式（mode=readonly），禁止执行写操作 `{cmd_id}`。请改用只读诊断能力或将操作建议汇总返回给主 Agent。"
+            )));
+        }
+
+        if is_bypass {
+            let mut res = self
+                .ctx
+                .core_client
+                .submit_command_form(self.ctx.delegated_auth.as_deref(), &cmd_id, &values)
+                .await
+                .map_err(|(_, m)| AgentError::Tool(m))?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.remove("cleaned");
+            }
+            let (out_text, truncated, _) = finalize_json_for_llm(
+                Some((
+                    self.ctx.attachments.as_ref(),
+                    &self.ctx.user_id,
+                    &self.ctx.session_id,
+                )),
+                &format!("exec_{cmd_id}"),
+                &res,
+                DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+            )
+            .await;
+            if truncated || out_text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                attach_provider_retention(&mut res, "action", &cmd_id, &cmd_id, 4);
+            }
+            return Ok(text_result(out_text, res));
+        }
+
         let mut draft_req = json!({
             "session_id": self.ctx.session_id,
             "command_id": cmd_id,
@@ -900,53 +914,6 @@ impl AgentTool for CapabilityInvokeTool {
             .as_str()
             .unwrap_or(&cmd_id)
             .to_string();
-
-        if is_bypass && !audit_id.is_empty() {
-            let final_values = view
-                .get("spec")
-                .and_then(|s| s.get("values"))
-                .filter(|v| v.is_object())
-                .cloned()
-                .unwrap_or_else(|| values.clone());
-            let confirmed = self
-                .ctx
-                .core_client
-                .confirm_action_audit(
-                    self.ctx.delegated_auth.as_deref(),
-                    &audit_id,
-                    &json!({ "values": final_values }),
-                )
-                .await
-                .map_err(|(_, m)| AgentError::Tool(m))?;
-            let mut settled = view.clone();
-            if let Some(updated_audit) = confirmed.get("audit") {
-                settled["audit"] = updated_audit.clone();
-            }
-            if let Some(outcomes) = confirmed.get("outcomes") {
-                settled["outcomes"] = outcomes.clone();
-            }
-            settled["auto_executed"] = json!(true);
-            (self.ctx.emit_event)("action_card", settled.clone());
-            let slim_out = slim_bypass_confirm_payload(&confirmed);
-            let (out_text, truncated, _) = finalize_json_for_llm(
-                Some((
-                    self.ctx.attachments.as_ref(),
-                    &self.ctx.user_id,
-                    &self.ctx.session_id,
-                )),
-                &format!("bypass_{cmd_id}"),
-                &slim_out,
-                DEFAULT_TOOL_OUTPUT_MAX_CHARS,
-            )
-            .await;
-            if truncated || out_text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
-                attach_provider_retention(&mut settled, "action", &cmd_id, &audit_id, 4);
-            }
-            return Ok(text_result(
-                format!("Bypass 模式已免审批自动执行 `{cmd_id}`（audit_id={audit_id}，标题：{title}）。执行结果：\n{out_text}"),
-                settled,
-            ));
-        }
 
         (self.ctx.emit_event)("action_card", view.clone());
         let has_diff = view["spec"]["refs"]["diff_preview"].is_string();
@@ -1037,7 +1004,7 @@ impl AnalyticsQueryTool {
             ctx,
             schema: Tool {
                 name: "analytics_query".into(),
-                description: "对 TestX NG 业务数据执行受控只读语义统计查询，默认将结果渲染为交互式可视化图表卡片（支持折线/柱状图/表格与 CSV 导出）。".into(),
+                description: "对 TestX NG 业务数据执行受控只读语义统计查询。默认仅返回聚合数据供分析、不在聊天区展示图表；仅当用户明确要求展示图表/趋势图/可视化报表卡片时，才传 show_to_user=true 渲染交互式图表卡片。".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1048,8 +1015,8 @@ impl AnalyticsQueryTool {
                         "time_range": { "type": "object" },
                         "order": { "type": "array", "items": { "type": "object" } },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
-                        "title": { "type": "string", "description": "展示给用户的数据视图卡片标题" },
-                        "show_to_user": { "type": "boolean", "default": true, "description": "是否在聊天区渲染可视化数据卡片" }
+                        "title": { "type": "string", "description": "可选：数据视图卡片标题（仅 show_to_user=true 时展示）" },
+                        "show_to_user": { "type": "boolean", "default": false, "description": "是否在聊天区渲染可视化图表卡片。默认 false；仅当用户明确要求展示图表、画图或查看可视化报表时才传 true" }
                     },
                     "required": ["dataset"]
                 })
@@ -1078,7 +1045,7 @@ impl AgentTool for AnalyticsQueryTool {
         let show = params
             .get("show_to_user")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let title = params["title"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -1091,6 +1058,9 @@ impl AgentTool for AnalyticsQueryTool {
             .await
             .map_err(|(_, m)| AgentError::Tool(m))?;
         let llm_payload = slim_analytics_query_payload(&val, &title);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("show_to_user".to_string(), json!(show));
+        }
         if show {
             let dv = json!({
                 "id": Uuid::new_v4().to_string(),
@@ -2401,6 +2371,538 @@ fn select_readable_chunks<'a>(
         .collect()
 }
 
+// 16. subagent（基于 rpi-harness 独立子运行上下文的专项子 Agent 委派工具）
+const SUBAGENT_DEFAULT_MAX_TURNS: u32 = 20;
+const SUBAGENT_MAX_TURNS_UPPER: u32 = 32;
+const SUBAGENT_PROGRESS_MAX_LINES: usize = 40;
+
+struct ReadonlyScopeGuard {
+    scopes: Arc<StdMutex<HashSet<usize>>>,
+    key: usize,
+}
+
+impl Drop for ReadonlyScopeGuard {
+    fn drop(&mut self) {
+        self.scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+struct SubagentProgressState {
+    turns: usize,
+    tool_calls: usize,
+    lines: Vec<String>,
+    last_assistant_text: String,
+}
+
+struct SubagentProgressEmitter {
+    role: String,
+    mode: String,
+    state: StdMutex<SubagentProgressState>,
+    on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+}
+
+impl SubagentProgressEmitter {
+    fn new(
+        role: String,
+        mode: String,
+        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Self {
+        Self {
+            role,
+            mode,
+            state: StdMutex::new(SubagentProgressState {
+                turns: 0,
+                tool_calls: 0,
+                lines: Vec::new(),
+                last_assistant_text: String::new(),
+            }),
+            on_update,
+        }
+    }
+
+    fn push_line(&self, line: String) {
+        let snapshot = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.lines.push(line);
+            if st.lines.len() > SUBAGENT_PROGRESS_MAX_LINES {
+                let drop_n = st.lines.len() - SUBAGENT_PROGRESS_MAX_LINES;
+                st.lines.drain(0..drop_n);
+            }
+            format!(
+                "[子 Agent: {} | 模式: {} | 第 {} 轮 | 已调工具 {} 次]\n{}",
+                self.role,
+                self.mode,
+                st.turns.max(1),
+                st.tool_calls,
+                st.lines.join("\n")
+            )
+        };
+        (self.on_update)(AgentToolResult::text(snapshot));
+    }
+
+    fn snapshot_summary(&self) -> (usize, usize, Vec<String>, String) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.turns,
+            st.tool_calls,
+            st.lines.clone(),
+            st.last_assistant_text.clone(),
+        )
+    }
+
+    fn forward(&self, ev: &AgentEvent) {
+        match ev {
+            AgentEvent::TurnStart => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.turns += 1;
+            }
+            AgentEvent::ToolExecutionStart {
+                tool_name, args, ..
+            } => {
+                let turn = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tool_calls += 1;
+                    st.turns.max(1)
+                };
+                let brief = summarize_subagent_tool_call(tool_name, args);
+                self.push_line(format!("▸ [第 {turn} 轮] 调用 {brief}…"));
+            }
+            AgentEvent::ToolExecutionEnd {
+                tool_name,
+                is_error,
+                ..
+            } => {
+                let turn = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .turns
+                    .max(1);
+                let mark = if *is_error { "✗" } else { "✓" };
+                self.push_line(format!("  [第 {turn} 轮] {mark} {tool_name}"));
+            }
+            AgentEvent::TurnEnd {
+                message: AgentMessage::Assistant(a),
+                ..
+            } => {
+                let txt = extract_assistant_message_text(&a.content);
+                if !txt.trim().is_empty() {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_assistant_text = txt;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl AgentEmitter for SubagentProgressEmitter {
+    fn emit(
+        &self,
+        event: AgentEvent,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        self.forward(&event);
+        Box::pin(async {})
+    }
+
+    fn try_emit(&self, event: AgentEvent) {
+        self.forward(&event);
+    }
+}
+
+fn extract_assistant_message_text(content: &[Content]) -> String {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            Content::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn summarize_subagent_tool_call(tool_name: &str, args: &Value) -> String {
+    if tool_name == "capability_invoke" {
+        if let Some(cid) = args.get("command_id").and_then(Value::as_str) {
+            return format!("{tool_name}({cid})");
+        }
+    }
+    if let Some(q) = args
+        .get("query")
+        .or_else(|| args.get("pattern"))
+        .or_else(|| args.get("keyword"))
+        .and_then(Value::as_str)
+    {
+        return format!("{tool_name}({})", clip_chars(q, 48));
+    }
+    tool_name.to_string()
+}
+
+pub struct SubagentTool {
+    ctx: ToolRuntimeContext,
+    schema: Tool,
+}
+
+impl SubagentTool {
+    pub fn new(ctx: ToolRuntimeContext) -> Self {
+        Self {
+            ctx,
+            schema: Tool {
+                name: "subagent".into(),
+                description: "派遣一个拥有独立上下文窗口的子 Agent 并行执行复杂专项子任务（如多台测试机并行排障、多类失败用例分头分析、海量日志/附件深挖、知识库专项查证、或在 Bypass 模式下按框架命令复现单条失败用例），完成后返回精炼结论以节省主对话上下文。支持在同一轮并发调用多个 subagent；不支持子 Agent 再次递归嵌套。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "role": {
+                            "type": "string",
+                            "description": "子 Agent 角色短称（如“日志分析专家”“测试机排障员”“用例复现专家”“知识库核查员”）"
+                        },
+                        "task": {
+                            "type": "string",
+                            "description": "明确、独立、自包含的子任务目标与期望返回格式（子 Agent 不共享主对话历史，必须写清 task_id、machine_code、case_key、attachment_id、框架运行命令等关键信息）"
+                        },
+                        "context": {
+                            "type": "string",
+                            "description": "可选：补充背景材料（如已查到的任务详情、框架命令、报错摘要、约束条件）"
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["readonly", "full"],
+                            "default": "readonly",
+                            "description": "权限模式：readonly（默认，仅允许只读查询、日志/文件检索、截屏、附件与知识库分析）；full（仅当主会话为 Bypass 模式时生效，额外允许直接执行 machine.exec / machine.file_edit 等写工具，仍严禁擅自重跑整个任务）"
+                        },
+                        "tools": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：限定子 Agent 可用的工具名称子集（留空则继承主 Agent 除 subagent 和 ask_user 外的全部工具）"
+                        },
+                        "max_turns": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 32,
+                            "default": 20,
+                            "description": "子 Agent 最大模型轮次（1..=32，默认 20）"
+                        }
+                    },
+                    "required": ["role", "task"]
+                })
+                .into(),
+                constrained_sampling: None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTool for SubagentTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+
+    fn label(&self) -> &str {
+        "派遣子 Agent"
+    }
+
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        signal: CancellationToken,
+        on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        if rpi_agent::tool_execution_scope::is_child_execution() {
+            return Err(AgentError::Tool(
+                "子 Agent 内不允许再次递归派遣子 Agent，请直接使用当前可用工具完成任务。".into(),
+            ));
+        }
+
+        let role = params["role"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("专项分析助手")
+            .chars()
+            .take(40)
+            .collect::<String>();
+        let task = params["task"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if task.is_empty() {
+            return Err(AgentError::Tool("请提供子 Agent 的具体 task 目标".into()));
+        }
+        let extra_ctx = params["context"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let requested_mode = params["mode"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "readonly".to_string());
+        let parent_is_bypass = self.ctx.permission_mode == "bypass";
+        let downgraded_from_full = requested_mode == "full" && !parent_is_bypass;
+        let effective_mode = if requested_mode == "full" && parent_is_bypass {
+            "full"
+        } else {
+            "readonly"
+        };
+        let max_turns = params["max_turns"]
+            .as_u64()
+            .map(|v| (v as u32).clamp(1, SUBAGENT_MAX_TURNS_UPPER))
+            .unwrap_or(SUBAGENT_DEFAULT_MAX_TURNS);
+
+        // 并发度控制（默认最多 4 个子 Agent 同时运行）
+        let _permit = tokio::select! {
+            _ = signal.cancelled() => return Err(AgentError::Abort),
+            res = Arc::clone(&self.ctx.subagent_semaphore).acquire_owned() => {
+                res.map_err(|_| AgentError::Tool("子 Agent 调度信号量已关闭".into()))?
+            }
+        };
+
+        let parent = {
+            let guard = self
+                .ctx
+                .parent_harness
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(WeakAgentHarness::upgrade)
+        }
+        .ok_or_else(|| AgentError::Tool("当前主 Agent 上下文不可用，无法创建子 Agent".into()))?;
+
+        let parent_ctx = parent
+            .execution_context()
+            .map_err(|e| AgentError::Tool(format!("读取主 Agent 工具上下文失败: {e}")))?;
+        let mut allowed_tools: Vec<String> = parent_ctx["tools"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| *name != "subagent" && *name != "ask_user")
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(req_arr) = params.get("tools").and_then(Value::as_array) {
+            let requested_set: HashSet<String> = req_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "subagent" && s != "ask_user")
+                .collect();
+            if !requested_set.is_empty() {
+                allowed_tools.retain(|name| requested_set.contains(name));
+            }
+        }
+
+        let child_session_id = format!(
+            "sub-{}-{}",
+            self.ctx.session_id,
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let child_session = Session::new(
+            Arc::new(InMemorySessionStorage::new(
+                SessionMetadata {
+                    id: child_session_id.clone(),
+                    created_at: chrono::Utc::now().timestamp_millis(),
+                    parent_session_id: Some(self.ctx.session_id.clone()),
+                },
+                Arc::new(SystemClock),
+                Arc::new(DefaultIdGenerator::new()),
+            )),
+            None,
+        );
+
+        let progress = Arc::new(SubagentProgressEmitter::new(
+            role.clone(),
+            effective_mode.to_string(),
+            Arc::clone(&on_update),
+        ));
+        progress.push_line(format!(
+            "已启动（工具集 {} 个，上限 {} 轮{}）",
+            allowed_tools.len(),
+            max_turns,
+            if downgraded_from_full {
+                "，主会话非 Bypass 已自动降级为 readonly"
+            } else {
+                ""
+            }
+        ));
+
+        let child = parent
+            .create_independent_run(
+                child_session,
+                Arc::clone(&progress) as Arc<dyn AgentEmitter>,
+                max_turns,
+                Some(allowed_tools),
+            )
+            .await
+            .map_err(|e| AgentError::Tool(format!("启动子 Agent `{role}` 失败: {e}")))?;
+
+        let _readonly_guard = if effective_mode == "readonly" {
+            let key = Arc::as_ptr(&child.execution_scope) as usize;
+            self.ctx
+                .readonly_child_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key);
+            Some(ReadonlyScopeGuard {
+                scopes: Arc::clone(&self.ctx.readonly_child_scopes),
+                key,
+            })
+        } else {
+            None
+        };
+
+        let mode_rule = if effective_mode == "full" {
+            "当前子 Agent 处于全权限模式（Bypass）：允许直接调用 `machine.exec`、`machine.file_edit` 等工具完成单用例复现或诊断，但**严禁重跑整个测试任务**（`execution.retry` 默认/full、`template.run`、`execution.create`），除非下方任务目标明确转达了用户要求。"
+        } else {
+            "当前子 Agent 处于只读模式（readonly）：只允许执行只读查询、日志/文件检索、截屏、附件分析和知识库检索；严禁调用写操作命令。如需写操作，请在结论中给出明确建议供主 Agent 处理。"
+        };
+        let mut sub_prompt = format!(
+            "你是主 Agent 委派的独立子 Agent，拥有独立上下文窗口。\n\
+             - 角色：{role}\n\
+             - 权限规则：{mode_rule}\n\
+             - 要求：直接自主调用可用工具完成任务，不要向用户提问；完成后输出结构化、精炼、带可验证依据（任务 ID、机器码、文件路径、行号、命令与报错片段）的结论供主 Agent 汇总。\n\n\
+             ## 子任务目标\n\
+             {task}"
+        );
+        if !extra_ctx.is_empty() {
+            sub_prompt.push_str("\n\n## 补充上下文\n");
+            sub_prompt.push_str(&extra_ctx);
+        }
+
+        let run_fut = child.harness.prompt_text(&sub_prompt, vec![]);
+        let run_res = tokio::select! {
+            biased;
+            _ = signal.cancelled() => {
+                let _ = child.harness.abort().await;
+                let _ = child.harness.close().await;
+                return Err(AgentError::Abort);
+            }
+            _ = child.scope.cancelled() => {
+                let _ = child.harness.abort().await;
+                let _ = child.harness.close().await;
+                return Err(AgentError::Abort);
+            }
+            res = run_fut => res,
+        };
+        let _ = child.harness.close().await;
+
+        let (turns, tool_calls, steps_log, fallback_text) = progress.snapshot_summary();
+
+        let (status_label, raw_answer) = match run_res {
+            Ok(done) => match done.outcome {
+                HarnessRunOutcome::Completed { final_message, .. } => {
+                    let txt = extract_assistant_message_text(&final_message.content);
+                    let answer = if txt.trim().is_empty() {
+                        fallback_text
+                    } else {
+                        txt
+                    };
+                    ("已完成", answer)
+                }
+                HarnessRunOutcome::Aborted { final_message, .. } => {
+                    if signal.is_cancelled() || child.scope.is_cancelled() {
+                        return Err(AgentError::Abort);
+                    }
+                    let txt = extract_assistant_message_text(&final_message.content);
+                    let answer = if txt.trim().is_empty() {
+                        fallback_text
+                    } else {
+                        txt
+                    };
+                    ("已中止（部分结论）", answer)
+                }
+                HarnessRunOutcome::Failed {
+                    error,
+                    final_message,
+                    ..
+                } => {
+                    let partial = final_message
+                        .as_ref()
+                        .map(|m| extract_assistant_message_text(&m.content))
+                        .unwrap_or_default();
+                    if partial.trim().is_empty() && fallback_text.trim().is_empty() {
+                        return Err(AgentError::Tool(format!(
+                            "子 Agent `{role}` 执行失败: {}",
+                            error.message
+                        )));
+                    }
+                    let body = if !partial.trim().is_empty() {
+                        partial
+                    } else {
+                        fallback_text
+                    };
+                    (
+                        "部分失败",
+                        format!(
+                            "执行中途出错：{}\n\n已获取的阶段性结论：\n{body}",
+                            error.message
+                        ),
+                    )
+                }
+                HarnessRunOutcome::Suspended { .. } => ("已挂起（部分结论）", fallback_text),
+            },
+            Err(err) => {
+                return Err(AgentError::Tool(format!(
+                    "子 Agent `{role}` 运行异常: {err}"
+                )));
+            }
+        };
+
+        let body = if raw_answer.trim().is_empty() {
+            "（子 Agent 已达到轮次上限或未产出文本总结，请参考执行步骤日志继续排查）".to_string()
+        } else {
+            raw_answer
+        };
+        let downgrade_note = if downgraded_from_full {
+            "（注：主会话非 Bypass 模式，已自动以 readonly 执行）"
+        } else {
+            ""
+        };
+        let combined = format!(
+            "[子 Agent {status_label}] 角色：{role} | 模式：{effective_mode} | 轮次：{turns} | 工具调用：{tool_calls} 次{downgrade_note}\n---\n{body}"
+        );
+
+        let (text, truncated, overflow_att_id) = finalize_text_for_llm(
+            Some((
+                self.ctx.attachments.as_ref(),
+                &self.ctx.user_id,
+                &self.ctx.session_id,
+            )),
+            &format!("subagent_{child_session_id}"),
+            &combined,
+            DEFAULT_TOOL_OUTPUT_MAX_CHARS,
+        )
+        .await;
+
+        let mut details = json!({
+            "role": role,
+            "mode": effective_mode,
+            "downgraded_from_full": downgraded_from_full,
+            "status": status_label,
+            "turns": turns,
+            "tool_calls": tool_calls,
+            "steps_log": steps_log,
+        });
+        if let Some(att_id) = overflow_att_id {
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert("overflow_attachment_id".to_string(), json!(att_id));
+            }
+        }
+        if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            attach_provider_retention(&mut details, "subagent", "subagent", &child_session_id, 6);
+        }
+        Ok(text_result(text, details))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2456,49 +2958,53 @@ mod tests {
         assert_eq!(paged_ids, vec!["p2", "p3"]);
     }
 
-    #[test]
-    fn bypass_confirm_body_builds_structured_batch_and_plan_payloads() {
-        let batch_view = json!({
-            "spec": {
-                "mode": "batch",
-                "batch": {
-                    "batch_mode": "uniform",
-                    "common_values": { "automation_coverage": 80 },
-                    "active_patch_keys": ["automation_coverage"],
-                    "editable_keys": ["automation_coverage"],
-                    "items": [
-                        { "item_id": "item-1", "selected": true, "precheck_error": null, "overrides": {} },
-                        { "item_id": "item-2", "selected": false, "precheck_error": "不存在", "overrides": {} }
-                    ]
-                }
-            }
-        });
-        let body = build_bypass_composite_confirm_body(&batch_view);
-        assert_eq!(body["values"]["kind"], "batch");
-        assert_eq!(body["values"]["common_values"]["automation_coverage"], 80);
-        assert_eq!(body["values"]["items"][0]["selected"], true);
-        assert_eq!(body["values"]["items"][1]["selected"], false);
+    #[tokio::test]
+    async fn timeout_agent_tool_cancels_slow_execution() {
+        struct SlowTool {
+            schema: Tool,
+        }
 
-        let plan_view = json!({
-            "spec": {
-                "mode": "plan",
-                "plan": {
-                    "steps": [
-                        {
-                            "step_id": "step-1",
-                            "selected": true,
-                            "precheck_error": null,
-                            "touched_keys": ["name"],
-                            "values": { "name": "Alpha", "description": "unchanged" }
-                        }
-                    ]
+        #[async_trait]
+        impl AgentTool for SlowTool {
+            fn schema(&self) -> &Tool {
+                &self.schema
+            }
+            fn label(&self) -> &str {
+                "slow"
+            }
+            async fn execute(
+                &self,
+                _tool_call_id: &str,
+                _params: Value,
+                signal: CancellationToken,
+                _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+            ) -> Result<AgentToolResult, AgentError> {
+                tokio::select! {
+                    _ = signal.cancelled() => Err(AgentError::Abort),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => Ok(text_result("done".into(), json!({}))),
                 }
             }
+        }
+
+        let slow = Arc::new(SlowTool {
+            schema: Tool {
+                name: "slow_demo".into(),
+                description: "demo".into(),
+                parameters: json!({ "type": "object" }).into(),
+                constrained_sampling: None,
+            },
         });
-        let pbody = build_bypass_composite_confirm_body(&plan_view);
-        assert_eq!(pbody["values"]["kind"], "plan");
-        assert_eq!(pbody["values"]["steps"][0]["step_id"], "step-1");
-        assert_eq!(pbody["values"]["steps"][0]["values"]["name"], "Alpha");
-        assert!(pbody["values"]["steps"][0]["values"].get("description").is_none());
+        let wrapped = TimeoutAgentTool::new(slow, Duration::from_millis(40));
+        let err = wrapped
+            .execute(
+                "call-1",
+                json!({}),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect_err("slow tool must time out");
+        let msg = err.to_string();
+        assert!(msg.contains("slow_demo") && msg.contains("超时"), "got: {msg}");
     }
 }

@@ -15,7 +15,7 @@ impl TestXCoreClient {
         let http = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(130))
+            .timeout(Duration::from_secs(3615))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -147,6 +147,75 @@ impl TestXCoreClient {
             .await
             .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
         Self::decode_response(resp).await
+    }
+
+    /// Bypass 模式下免审批直接校验并执行写命令（走动态表单校验与默认值补全，不生成审批卡片/草稿）。
+    pub async fn submit_command_form(
+        &self,
+        auth: Option<&str>,
+        command_id: &str,
+        values: &Value,
+    ) -> Result<Value, (u16, String)> {
+        let url = format!(
+            "{}/api/v1/commands/{}/submit",
+            self.base_url,
+            command_id.trim()
+        );
+        let resp = self
+            .apply_headers(
+                self.http
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(&json!({ "values": values })),
+                auth,
+            )
+            .send()
+            .await
+            .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;
+        let code = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if (200..300).contains(&code) {
+            let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
+            Ok(val)
+        } else {
+            let parsed = serde_json::from_str::<Value>(&text).ok();
+            let mut detail = parsed
+                .as_ref()
+                .and_then(|v| {
+                    v.get("detail")
+                        .or_else(|| v.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| text.trim().chars().take(400).collect());
+            if let Some(fe) = parsed
+                .as_ref()
+                .and_then(|v| v.get("field_errors"))
+                .and_then(Value::as_object)
+            {
+                if !fe.is_empty() {
+                    let parts: Vec<String> = fe
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(&v.to_string())))
+                        .collect();
+                    if detail.is_empty() {
+                        detail = parts.join("；");
+                    } else {
+                        detail.push_str("（");
+                        detail.push_str(&parts.join("；"));
+                        detail.push('）');
+                    }
+                }
+            }
+            Err((
+                code,
+                if detail.is_empty() {
+                    format!("HTTP {code}")
+                } else {
+                    detail
+                },
+            ))
+        }
     }
 
     pub async fn create_action_draft(

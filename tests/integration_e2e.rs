@@ -69,7 +69,7 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
             sse_chunk(json!({"id":"r1","model":"qwen-coder","choices":[{"index":0,"delta":{"role":"assistant","content":"<think>先截屏看现场并统计机器状态"},"finish_reason":null}]})),
             sse_chunk(json!({"id":"r1","model":"qwen-coder","choices":[{"index":0,"delta":{"content":"</think>"},"finish_reason":null}]})),
             sse_chunk(json!({"id":"r1","model":"qwen-coder","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.screenshot\",\"payload\":{\"machine_code\":\"win7-01\"}}"}}]},"finish_reason":null}]})),
-            sse_chunk(json!({"id":"r1","model":"qwen-coder","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"analytics_query","arguments":"{\"dataset\":\"machines\",\"measures\":[\"count\"],\"dimensions\":[\"os_type\"],\"title\":\"机器 OS 分布\"}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"r1","model":"qwen-coder","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"analytics_query","arguments":"{\"dataset\":\"machines\",\"measures\":[\"count\"],\"dimensions\":[\"os_type\"],\"title\":\"机器 OS 分布\",\"show_to_user\":true}"}}]},"finish_reason":null}]})),
             sse_chunk(json!({"id":"r1","model":"qwen-coder","choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"c3","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.file_edit\",\"payload\":{\"machine_code\":\"win7-01\",\"path\":\"/workspace/a.ini\",\"old_text\":\"a=1\",\"new_text\":\"a=2\"}}"}}]},"finish_reason":null}]})),
             sse_chunk(json!({"id":"r1","model":"qwen-coder","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":40,"total_tokens":160}})),
             "data: [DONE]\n\n".to_string(),
@@ -478,6 +478,8 @@ async fn end_to_end_gateway_failover_rpi_tools_screenshot_action_and_tree() {
 #[tokio::test]
 async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands() {
     let recorded_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let submit_hits = Arc::new(Mutex::new(0usize));
+    let draft_hits = Arc::new(Mutex::new(0usize));
     let confirm_hits = Arc::new(Mutex::new(0usize));
     let llm_queue = Arc::new(Mutex::new(VecDeque::from(vec![
         // Turn 1: 调用写命令 machine.exec
@@ -514,32 +516,62 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
     ))
     .await;
 
+    let submit_hits_clone = Arc::clone(&submit_hits);
+    let draft_hits_clone = Arc::clone(&draft_hits);
     let hits_clone = Arc::clone(&confirm_hits);
     let mock_core = spawn_router(
         Router::new()
             .route(
                 "/api/v1/commands/{id}",
                 get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
-                    Json(json!({ "command": { "id": id, "mode": "write" } }))
+                    Json(json!({ "command": { "id": id, "mode": "write", "batchable": false } }))
+                }),
+            )
+            .route(
+                "/api/v1/commands/machine.exec/submit",
+                post(move |Json(body): Json<Value>| {
+                    let hits = Arc::clone(&submit_hits_clone);
+                    async move {
+                        *hits.lock().unwrap() += 1;
+                        assert_eq!(body["values"]["machine_code"], "win7-01");
+                        assert_eq!(body["values"]["command"], "whoami");
+                        Json(json!({
+                            "ok": true,
+                            "command_id": "machine.exec",
+                            "message": "远程命令执行完成（succeeded=true）",
+                            "data": {
+                                "machine_code": "win7-01",
+                                "succeeded": true,
+                                "return_code": 0,
+                                "output": "win7-01\\tester\n"
+                            },
+                            "summary": { "machine_code": "win7-01", "succeeded": true },
+                            "cleaned": { "machine_code": "win7-01", "command": "whoami" }
+                        }))
+                    }
                 }),
             )
             .route(
                 "/api/v1/commands/actions/draft",
-                post(|| async {
-                    Json(json!({
-                        "audit": {
-                            "id": "audit-bypass-1",
-                            "kind": "single",
-                            "command_id": "machine.exec",
-                            "title": "在测试机执行命令",
-                            "danger": true,
-                            "status": "pending"
-                        },
-                        "spec": {
-                            "title": "在测试机执行命令",
-                            "values": { "machine_code": "win7-01", "command": "whoami" }
-                        }
-                    }))
+                post(move || {
+                    let hits = Arc::clone(&draft_hits_clone);
+                    async move {
+                        *hits.lock().unwrap() += 1;
+                        Json(json!({
+                            "audit": {
+                                "id": "audit-bypass-1",
+                                "kind": "single",
+                                "command_id": "machine.exec",
+                                "title": "在测试机执行命令",
+                                "danger": true,
+                                "status": "pending"
+                            },
+                            "spec": {
+                                "title": "在测试机执行命令",
+                                "values": { "machine_code": "win7-01", "command": "whoami" }
+                            }
+                        }))
+                    }
                 }),
             )
             .route(
@@ -692,16 +724,44 @@ async fn per_model_thinking_levels_and_bypass_mode_auto_executes_write_commands(
         }
     }
 
-    assert_eq!(*confirm_hits.lock().unwrap(), 1, "bypass mode must auto-confirm write command");
+    assert_eq!(
+        *submit_hits.lock().unwrap(),
+        1,
+        "bypass mode must execute write command directly via /submit"
+    );
+    assert_eq!(
+        *draft_hits.lock().unwrap(),
+        0,
+        "bypass mode must NOT create approval draft cards"
+    );
+    assert_eq!(
+        *confirm_hits.lock().unwrap(),
+        0,
+        "bypass mode must NOT confirm approval cards"
+    );
+    let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        detail["audits"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+        "bypass mode must not produce approval card audits: {}",
+        detail["audits"]
+    );
     let reqs = recorded_llm_reqs.lock().unwrap();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0]["reasoning_effort"], json!("xhigh"));
     let second_body = serde_json::to_string(&reqs[1]).unwrap();
     assert!(
-        second_body.contains("Bypass 模式已免审批自动执行")
-            && second_body.contains("win7-01")
-            && second_body.contains("tester"),
-        "expected bypass command stdout returned to LLM: {second_body}"
+        second_body.contains("win7-01") && second_body.contains("tester"),
+        "expected bypass command stdout returned directly to LLM: {second_body}"
+    );
+    assert!(
+        !second_body.contains("audit-bypass-1"),
+        "bypass tool output must not carry approval audit card: {second_body}"
     );
 }
 
@@ -1010,6 +1070,11 @@ async fn tool_output_budget_overflow_attachment_expiry_and_context_usage() {
 
         let t3 = tool_contents.iter().find(|(id, _)| *id == "t3").unwrap().1;
         assert!(!t3.contains("\"data_view\""), "analytics_query must not duplicate data_view in LLM text: {t3}");
+        let detail_cards = detail1["cards"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !detail_cards.iter().any(|c| c["type"] == "data_view"),
+            "analytics_query must NOT emit data_view card when show_to_user is omitted/false: {detail_cards:?}"
+        );
     }
 
     // Turn 2 + Turn 3：验证 capability_describe 在超过 additionalTurns=1 后自动过期折叠
@@ -1340,4 +1405,253 @@ async fn attachment_search_list_grep_and_query_json_e2e() {
     let c5_json: Value = serde_json::from_str(c5).expect("c5 should be compact valid JSON");
     assert_eq!(c5_json["groups"][0], json!({ "value": "windows", "count": 300 }));
     assert_eq!(c5_json["groups"][1], json!({ "value": "linux", "count": 100 }));
+}
+
+#[tokio::test]
+async fn subagent_tool_runs_isolated_child_and_enforces_readonly() {
+    let recorded_llm_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let read_hits = Arc::new(Mutex::new(0usize));
+    let submit_hits = Arc::new(Mutex::new(0usize));
+
+    let llm_queue = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Req 0 (Parent Turn 1): 派遣只读子 Agent 排查任务
+        [
+            sse_chunk(json!({"id":"p1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"sub1","type":"function","function":{"name":"subagent","arguments":"{\"role\":\"日志排查专家\",\"task\":\"排查 task-99 失败原因，注意不要改动测试机\",\"mode\":\"readonly\",\"max_turns\":4}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"p1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":500,"completion_tokens":40,"total_tokens":540}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Req 1 (Child Turn 1): 子 Agent 调用只读 execution.get + 尝试写操作 machine.exec（后者必须被只读护栏拦截）
+        [
+            sse_chunk(json!({"id":"ch1","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"ct1","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"execution.get\",\"payload\":{\"task_id\":\"task-99\"}}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"ch1","model":"qwen-200k","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"ct2","type":"function","function":{"name":"capability_invoke","arguments":"{\"command_id\":\"machine.exec\",\"payload\":{\"machine_code\":\"win-1\",\"command\":\"whoami\"}}"}}]},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"ch1","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":400,"completion_tokens":50,"total_tokens":450}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Req 2 (Child Turn 2): 子 Agent 总结结论返回给主 Agent
+        [
+            sse_chunk(json!({"id":"ch2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"根因已定位：数据库连接超时（仅执行只读分析）。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"ch2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":600,"completion_tokens":30,"total_tokens":630}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+        // Req 3 (Parent Turn 2): 主 Agent 收到子 Agent 精炼结论后向用户作答
+        [
+            sse_chunk(json!({"id":"p2","model":"qwen-200k","choices":[{"index":0,"delta":{"role":"assistant","content":"经子 Agent 排查，task-99 失败原因为数据库连接超时。"},"finish_reason":null}]})),
+            sse_chunk(json!({"id":"p2","model":"qwen-200k","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":700,"completion_tokens":30,"total_tokens":730}})),
+            "data: [DONE]\n\n".to_string(),
+        ].concat(),
+    ])));
+
+    let rec_clone = Arc::clone(&recorded_llm_reqs);
+    let q_clone = Arc::clone(&llm_queue);
+    let llm_upstream = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let rec = Arc::clone(&rec_clone);
+            let q = Arc::clone(&q_clone);
+            async move {
+                rec.lock().unwrap().push(body);
+                let sse = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| "data: [DONE]\n\n".to_string());
+                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+            }
+        }),
+    ))
+    .await;
+
+    let read_hits_c = Arc::clone(&read_hits);
+    let submit_hits_c = Arc::clone(&submit_hits);
+    let mock_core = spawn_router(
+        Router::new()
+            .route(
+                "/api/v1/commands/{id}",
+                get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    let mode = if id == "execution.get" { "read" } else { "write" };
+                    Json(json!({ "command": { "id": id, "mode": mode, "batchable": false } }))
+                }),
+            )
+            .route(
+                "/api/v1/commands/execution.get/execute",
+                post(move || {
+                    let hits = Arc::clone(&read_hits_c);
+                    async move {
+                        *hits.lock().unwrap() += 1;
+                        Json(json!({
+                            "ok": true,
+                            "data": { "id": "task-99", "status": "completed", "failed_cases": 3 }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/commands/machine.exec/submit",
+                post(move || {
+                    let hits = Arc::clone(&submit_hits_c);
+                    async move {
+                        *hits.lock().unwrap() += 1;
+                        Json(json!({ "ok": true, "data": { "output": "should not run" } }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/commands/actions",
+                get(|| async { Json(json!({ "items": [] })) }),
+            ),
+    )
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn AiStore> = Arc::new(MemoryAiStore::new());
+    let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), "test-secret"));
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp_dir.path().to_path_buf(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let core_client = TestXCoreClient::new(&mock_core);
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb_sub"),
+        "test-secret",
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_base = format!("http://{}", listener.local_addr().unwrap());
+    let internal_token = "tok-subagent-test".to_string();
+
+    let orchestrator = Arc::new(WorkspaceOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&gateway),
+        core_client.clone(),
+        Arc::clone(&attachments),
+        Arc::clone(&knowledge),
+        format!("{ai_base}/v1"),
+        internal_token.clone(),
+    ));
+    let app = build_router(AppState {
+        store: Arc::clone(&store),
+        gateway,
+        orchestrator,
+        attachments,
+        knowledge,
+        core_client,
+        mcp_client: RemoteMcpClient::new(),
+        internal_token: internal_token.clone(),
+        secret_key: "test-secret".to_string(),
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let req_hdr = |rb: reqwest::RequestBuilder| {
+        rb.header("X-TestX-Internal-Token", &internal_token)
+            .header("X-TestX-User-Id", "u-sub")
+            .header("X-TestX-Username", "tester")
+            .header("X-TestX-Is-Superuser", "true")
+            .header("X-TestX-Delegated-Auth", "Bearer fake-jwt")
+    };
+
+    let model: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/admin/models")))
+        .json(&json!({
+            "name": "Qwen-Subagent",
+            "provider": "openai",
+            "model_type": "chat",
+            "model_id": "qwen-200k",
+            "base_url": format!("{llm_upstream}/v1"),
+            "supports_reasoning": false,
+            "context_window": 200000,
+            "is_default": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 故意在 Bypass 模式下测试 readonly 子 Agent：只读护栏必须依然拦截写操作
+    let sess: Value = req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({
+            "model_id": model["id"],
+            "permission_mode": "bypass"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = sess["id"].as_str().unwrap().to_string();
+
+    req_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}/prompt")))
+        .json(&json!({
+            "text": "帮我复杂排查 task-99",
+            "permission_mode": "bypass"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let detail: Value = req_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !detail["running"].as_bool().unwrap_or(true)
+            && recorded_llm_reqs.lock().unwrap().len() >= 4
+        {
+            break;
+        }
+    }
+
+    assert_eq!(*read_hits.lock().unwrap(), 1, "readonly subagent must be able to execute read commands");
+    assert_eq!(*submit_hits.lock().unwrap(), 0, "readonly subagent MUST block write commands even in parent bypass mode");
+
+    let reqs = recorded_llm_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 4, "expected 2 parent LLM calls + 2 child LLM calls");
+
+    // 验证子 Agent 工具列表中不含 subagent 和 ask_user（禁止递归嵌套与子代理弹窗）
+    let child_tool_names: Vec<&str> = reqs[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(!child_tool_names.contains(&"subagent"), "child must not receive subagent tool");
+    assert!(!child_tool_names.contains(&"ask_user"), "child must not receive ask_user tool");
+    assert!(child_tool_names.contains(&"capability_invoke"));
+
+    // 验证子 Agent 收到了只读拦截提示
+    let child_req2_str = serde_json::to_string(&reqs[2]).unwrap();
+    assert!(
+        child_req2_str.contains("只读模式") && child_req2_str.contains("禁止执行写操作"),
+        "expected readonly write block feedback in child turn 2: {child_req2_str}"
+    );
+
+    // 验证主 Agent 收到了子 Agent 的精炼总结，而非子 Agent 内部原始工具调用细节
+    let parent_req2_msgs = reqs[3]["messages"].as_array().unwrap();
+    let sub_tool_msg = parent_req2_msgs
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "sub1")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    assert!(
+        sub_tool_msg.contains("[子 Agent 已完成]")
+            && sub_tool_msg.contains("日志排查专家")
+            && sub_tool_msg.contains("数据库连接超时"),
+        "expected subagent summary returned to parent: {sub_tool_msg}"
+    );
 }

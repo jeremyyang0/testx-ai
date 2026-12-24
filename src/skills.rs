@@ -259,11 +259,14 @@ const BUILTIN_SKILL_MD: &str = r#"# TestX NG 业务流程与排障导航
 ## 全局铁律
 1. **先查后写**：执行任何业务动作前先用 `capability_search` → `capability_describe` → `capability_invoke`。
 2. **读写审批分级**：
-   - 只读诊断（`machine.file_list`、`machine.file_glob`、`machine.file_grep`、`machine.file_read`、`machine.screenshot`、`execution.*`、`analytics.*`）免审批直接执行；
-   - 任何写入与 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、`execution.create` 等）调用 `capability_invoke` 后仅生成**审批卡片**，在用户点击确认前严禁声称已完成。
-3. **高频状态口径**：
+   - 只读诊断（`machine.file_list`、`machine.file_glob`、`machine.file_grep`、`machine.file_read`、`machine.screenshot`、`execution.*`、`framework.*`、`analytics.*`）始终免审批直接执行；
+   - 在 `Request Review` 模式下，写入与 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、`execution.create` 等）调用 `capability_invoke` 后仅生成**审批卡片**，在用户点击确认前严禁声称已完成；
+   - 在 `Bypass` 模式下，写入与 Shell 命令调用 `capability_invoke` 会**不生成审批卡片、直接作为工具执行并返回真实结果**。
+3. **高频状态与安全口径**：
    - `tasks.status = 'completed'` 仅代表执行结束，不等于全部通过，必须核对 `failed_cases` / `error_cases`；
    - 超融合托管测试机 `hci_power_state = 'stopped'` 且 `agent_status = 'offline'` 属于正常按需休眠态，并非故障；
+   - **禁止擅自重跑整任务**：除非用户明确要求，分析/排查任务时严禁调用 `execution.retry(mode="full")`（或不传 `mode` 默认整任务重跑）、`template.run`、`execution.create` 重跑整个任务；
+   - **复杂任务善用 `subagent`**：多机并发排障、多类失败分头分析、海量日志检索等复杂任务可直接调用 `subagent`（支持并发）分担上下文与执行步骤；
    - 收到 `<testx-page-context>` 时直接沿用上下文中的实体 ID（`task_id`/`machine_code`/`project_id`）展开排查，无需反问。
 "#;
 
@@ -283,19 +286,31 @@ const BUILTIN_REF_MACHINE_DIAG: &str = r#"# 测试机远程排障手册（PZAgen
 const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
 
 1. 排查失败任务时按以下顺序取证：
-   - `execution.get(task_id)` 查看总体状态、失败数、机器分配和报告链接；
+   - `execution.get(task_id)` 查看总体状态、失败数、报告链接，以及该任务关联的：
+     - `project`（项目仓库、绑定机器、`workspace_subdir` 工作区子目录名）；
+     - `allocations`（实际执行该任务的机器码与在线状态）；
+     - `machine_templates`（对应超融合机器模板、源模板机与已克隆测试机列表）；
+     - `framework_execution`（已合并项目覆写后的框架实际运行命令 `resolved_commands[].run_command`、`run_shell`、`workdir`、`env`/`run_env`、`retry_config` 及 `reproduce_hint`）；如需单独查其他框架配方可调 `framework.get(name, project_id)`。
    - 若失败用例数量较多，先用 `analytics_query(dataset="task_cases", filters=[{"member":"task_id","operator":"equals","values":[task_id]},{"member":"status","operator":"in","values":["failed","error"]}], dimensions=["error_type","machine_code"], measures=["count"])` 聚合定位高频报错类别与问题机器，再按需用 `execution.cases(task_id, status="failed", machine_code=..., case_key=...)` 分页抽样查看具体报错；
    - `execution.logs(task_id, machine_code=..., keyword=...)` 优先带 `keyword` / `is_regex` 精准检索报错行与上下文，或无 `keyword` 时查看尾部日志；
    - 若工具输出超长自动落盘为 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment` 检索，历史附件可用 `list_attachments` 找回；
    - 必要时联动 `machine.file_glob` / `machine.file_grep` / `machine.file_read` / `machine.screenshot` 查看测试机现场。
-2. 归因结论明确后，可调用 `execution.failure_handle` 生成归因卡片，并在用户确认后按需发起 `execution.retry`（重跑失败用例）。
+2. **使用框架运行命令复现与排查单条/局部用例**：
+   - 先从 `allocations` 或 `machine_templates[].cloned_machines` / `project.machine_codes` 中挑选一台 `agent_status == "online"` 且 `execution_status == "idle"` 的测试机（避免干扰 `busy` 机器或直接改动模板源机）；
+   - 先用 `machine.file_list` 确认测试机上 PZAgent workspace 下的 `<project.workspace_subdir>` 及 `framework_execution.workdir` 实际路径；
+   - 通过 `machine.exec` 执行复现时，**必须基于 `framework_execution.resolved_commands[].run_command`（配合对应的 `run_shell`、`cwd`、`env`/`run_env` 和任务参数）**，并结合 `retry_config.target_param` 或该框架原生的单用例过滤参数定向复现目标 `case_key`，禁止脱离框架配置手写不匹配的命令；
+   - 若会话处于 `Bypass` 权限模式，`machine.exec` 会直接作为工具执行并返回输出，无需审批卡片；处于 `Request Review` 模式时会弹出审批卡片等待用户确认；
+   - **严禁在排查/分析任务时擅自重跑整个任务**：除非用户明确要求，禁止调用 `execution.retry(mode="full")`（或不传 `mode` 默认整任务重跑）、`template.run` 或新建全量任务 `execution.create`；单用例验证请走测试机 `machine.exec` 定向执行。
+3. **复杂失败任务的并行子 Agent 协作**：
+   - 当失败用例跨多台机器、多种错误类型，或需同时核查日志、代码与知识库时，可并行调用多个 `subagent` 工具（如日志分析子 Agent + 知识库查证子 Agent + Bypass 下单用例复现子 Agent），子 Agent 在独立上下文中完成后返回精炼结论，由主 Agent 统一归因汇总。
+4. 归因结论明确后，可调用 `execution.failure_handle` 提交归因；**仅当用户明确要求重跑时**才调用 `execution.retry`（优先按 `mode="selected"` 或 `mode="failed"` 缩小范围，除非用户明确指定整任务重跑）。
 "#;
 
 const BUILTIN_REF_ANALYTICS: &str = r#"# 语义分析与单卡批量/组合审批规范
 
 ## 一、多维语义分析
 1. 查询统计报表、全局机器分布、大批量失败用例归类或趋势排行前，务必优先调用 `analytics_meta` + `analytics_query`（数据库侧聚合），不要用 `machine.list` / `failure.list` / 反复翻页 `execution.cases` 拉全量明细做手工统计。
-2. `analytics_query` 默认会在工作台渲染交互式 `DataViewCard`（折线图/柱状图/表格 + CSV 导出）。
+2. `analytics_query` 默认 `show_to_user=false`，仅返回聚合数据用于分析、不在聊天区渲染图表；只有当用户明确要求展示图表、趋势图或可视化报表时，才传 `show_to_user=true` 在工作台渲染交互式 `DataViewCard`（折线图/柱状图/表格 + CSV 导出）。
 
 ## 二、批量与组合操作单卡治理（严禁循环刷屏）
 当用户一次要求处理多个对象或组合执行多个动作时，严格遵循以下优先级（由高到低）：

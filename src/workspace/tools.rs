@@ -41,9 +41,9 @@ use crate::store::AiStore;
 use crate::testx_client::TestXCoreClient;
 use crate::workspace::budget::{
     attach_provider_retention, clip_chars, clip_text_for_llm, finalize_json_for_llm,
-    finalize_text_for_llm, slim_analytics_query_payload, slim_command_describe_payload,
-    slim_command_search_payload, AUTO_EXPIRE_RESULT_THRESHOLD_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS,
-    DISCOVERY_TOOL_MAX_CHARS,
+    finalize_text_for_llm, is_persistent_context_command, slim_analytics_query_payload,
+    slim_command_describe_payload, slim_command_search_payload, AUTO_EXPIRE_RESULT_THRESHOLD_CHARS,
+    DEFAULT_TOOL_OUTPUT_MAX_CHARS, DISCOVERY_TOOL_MAX_CHARS, PERSISTENT_CONTEXT_RETENTION_TURNS,
 };
 
 pub type EventCallback = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -586,7 +586,18 @@ impl AgentTool for CapabilityInvokeTool {
                     DEFAULT_TOOL_OUTPUT_MAX_CHARS,
                 )
                 .await;
-                if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                if is_persistent_context_command(&cmd_id) {
+                    if truncated {
+                        let scope = if mode == "read" { "read" } else { "action" };
+                        attach_provider_retention(
+                            &mut summary,
+                            scope,
+                            batch_mode,
+                            &cmd_id,
+                            PERSISTENT_CONTEXT_RETENTION_TURNS,
+                        );
+                    }
+                } else if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
                     let scope = if mode == "read" { "read" } else { "action" };
                     attach_provider_retention(&mut summary, scope, batch_mode, &cmd_id, 4);
                 }
@@ -727,7 +738,23 @@ impl AgentTool for CapabilityInvokeTool {
                     DEFAULT_TOOL_OUTPUT_MAX_CHARS,
                 )
                 .await;
-                if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+                let has_persistent_step = steps.iter().any(|s| {
+                    s["command_id"]
+                        .as_str()
+                        .is_some_and(is_persistent_context_command)
+                });
+                if has_persistent_step {
+                    if truncated {
+                        let scope = if all_read { "read" } else { "action" };
+                        attach_provider_retention(
+                            &mut summary,
+                            scope,
+                            plan_mode,
+                            "steps",
+                            PERSISTENT_CONTEXT_RETENTION_TURNS,
+                        );
+                    }
+                } else if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
                     let scope = if all_read { "read" } else { "action" };
                     attach_provider_retention(&mut summary, scope, plan_mode, "steps", 4);
                 }
@@ -855,7 +882,17 @@ impl AgentTool for CapabilityInvokeTool {
                 DEFAULT_TOOL_OUTPUT_MAX_CHARS,
             )
             .await;
-            if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            if is_persistent_context_command(&cmd_id) {
+                if truncated {
+                    attach_provider_retention(
+                        &mut details,
+                        "read",
+                        &cmd_id,
+                        &cmd_id,
+                        PERSISTENT_CONTEXT_RETENTION_TURNS,
+                    );
+                }
+            } else if truncated || text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
                 attach_provider_retention(&mut details, "read", &cmd_id, &cmd_id, 4);
             }
             return Ok(text_result(text, details));
@@ -889,7 +926,17 @@ impl AgentTool for CapabilityInvokeTool {
                 DEFAULT_TOOL_OUTPUT_MAX_CHARS,
             )
             .await;
-            if truncated || out_text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
+            if is_persistent_context_command(&cmd_id) {
+                if truncated {
+                    attach_provider_retention(
+                        &mut res,
+                        "action",
+                        &cmd_id,
+                        &cmd_id,
+                        PERSISTENT_CONTEXT_RETENTION_TURNS,
+                    );
+                }
+            } else if truncated || out_text.chars().count() > AUTO_EXPIRE_RESULT_THRESHOLD_CHARS {
                 attach_provider_retention(&mut res, "action", &cmd_id, &cmd_id, 4);
             }
             return Ok(text_result(out_text, res));
@@ -2998,7 +3045,7 @@ impl AgentTool for SubagentTool {
         };
 
         let mode_rule = if effective_mode == "full" {
-            "当前子 Agent 处于全权限模式（Bypass）：允许直接调用 `machine.exec`、`machine.file_edit` 等工具完成单用例复现或诊断，但**严禁重跑整个测试任务**（`execution.retry` 默认/full、`template.run`、`execution.create`），除非下方任务目标明确转达了用户要求。"
+            "当前子 Agent 处于全权限模式（Bypass）：允许直接调用 `machine.diagnostic_acquire` / `machine.terminal_open` / `machine.terminal_exec` / `machine.terminal_send` / `machine.terminal_close` / `machine.exec` / `machine.file_edit` 等工具完成单用例复现或诊断；复现前必须先读懂任务 `execution.get` 返回的 `execution_pipeline`（位于对应项目目录 `effective_cwd_relative`、先理解 `setup` 做了哪些环境准备动作并检查现场是否具备——缺失按 setup 补齐、已有则复用/激活、严格使用任务绑定驱动框架且非 pytest 框架严禁改用 pytest）；**严禁重跑整个测试任务**（`execution.retry` 默认/full、`template.run`、`execution.create`），除非下方任务目标明确转达了用户要求。"
         } else {
             "当前子 Agent 处于只读模式（readonly）：只允许执行只读查询、日志/文件检索、截屏、附件分析和知识库检索；严禁调用写操作命令。如需写操作，请在结论中给出明确建议供主 Agent 处理。"
         };

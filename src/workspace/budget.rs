@@ -15,10 +15,25 @@ use crate::attachments::AttachmentService;
 pub const DISCOVERY_TOOL_MAX_CHARS: usize = 10_000;
 pub const DEFAULT_TOOL_OUTPUT_MAX_CHARS: usize = 16_000;
 pub const AUTO_EXPIRE_RESULT_THRESHOLD_CHARS: usize = 2_500;
+pub const PERSISTENT_CONTEXT_RETENTION_TURNS: u8 = 24;
 pub const DESCRIBE_MAX_OPTIONS_INLINE: usize = 20;
 pub const DESCRIBE_OPTIONS_SAMPLE: usize = 15;
 const MAX_OVERFLOW_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
 pub const PROVIDER_CONTEXT_DIRECTIVE_KEY: &str = "rpi.providerContext";
+
+/// 判断是否为任务排查/执行阶段的高持久价值命令（含执行流水线、框架配方、前置脚本、排障机与终端会话信息）。
+/// 此类命令结果未溢出时不挂载 4 轮短期过期指令，防止 AI 在排查中途丢失驱动框架、项目工作目录与虚拟环境脚本。
+pub fn is_persistent_context_command(cmd_id: &str) -> bool {
+    matches!(
+        cmd_id.trim(),
+        "execution.get"
+            | "framework.get"
+            | "template.get"
+            | "project.get"
+            | "machine.diagnostic_acquire"
+            | "machine.terminal_open"
+    )
+}
 
 /// 为工具结果 `details` 注入 `rpi-agent` 原生的 `rpi.providerContext` 保留轮次指令。
 /// 超过 `additional_turns` 个助手回合后，发往模型时会替换为 `[Tool result content expired.]`，
@@ -613,5 +628,34 @@ mod tests {
         let cleaned = strip_internal_details(&details);
         assert!(cleaned.get(PROVIDER_CONTEXT_DIRECTIVE_KEY).is_none());
         assert_eq!(cleaned["total"], json!(10));
+    }
+
+    #[test]
+    fn persistent_context_commands_cover_execution_pipeline_and_exclude_bulk_lists() {
+        for cmd in [
+            "execution.get",
+            "framework.get",
+            "template.get",
+            "project.get",
+            "machine.diagnostic_acquire",
+            "machine.terminal_open",
+        ] {
+            assert!(
+                is_persistent_context_command(cmd),
+                "{cmd} should be exempt from 4-turn expiry"
+            );
+        }
+        for cmd in [
+            "execution.cases",
+            "execution.logs",
+            "machine.list",
+            "machine.file_read",
+            "machine.terminal_exec",
+        ] {
+            assert!(
+                !is_persistent_context_command(cmd),
+                "{cmd} should remain subject to short-term expiry when large"
+            );
+        }
     }
 }

@@ -281,8 +281,8 @@ const BUILTIN_REF_MACHINE_DIAG: &str = r#"# 测试机远程排障手册（PZAgen
    - 局部改配置优先用 `machine.file_edit`（系统会自动先跑 `dry_run` 生成差异 Diff 展现在审批卡片上）；
    - 新建/整文件覆盖用 `machine.file_write`；
    - **持久化交互终端（推荐，体验等同直接在机器上操作终端）**：
-     - 先用 `machine.terminal_open(machine_code, shell?, cwd?)` 启动常驻伪终端（Windows ConPTY / Win7 兼容 Pipe / Linux POSIX PTY），拿到 `session_id`；
-     - 用 `machine.terminal_exec(machine_code, session_id, command, timeout_seconds?)` 连续执行命令——完整保留 `cd`、环境变量、`venv`/`conda activate` 与真 TTY 行为，并自动剥离 ANSI 转义返回退出码和最新 `cwd`；
+     - 先用 `machine.terminal_open(machine_code, shell?, cwd?)` 启动常驻伪终端（Windows ConPTY / Win7 兼容 Pipe / Linux POSIX PTY），拿到 `session_id`；**排查任务时 `cwd` 请直接传 `execution_pipeline.effective_cwd_relative` 进入任务对应项目目录**（若新克隆机尚无项目代码，先在根目录 `git clone` 并切分支后再 `cd` 进入项目目录）；
+     - 用 `machine.terminal_exec(machine_code, session_id, command, timeout_seconds?)` 连续执行命令——完整保留 `cd`、环境变量、`venv`/`conda activate` 与真 TTY 行为，并自动剥离 ANSI 转义返回退出码和最新 `cwd`；**执行复现前，先通读 `execution_pipeline.setup` 理解任务前置做了哪些环境 setup 动作，先检查机器现场是否已具备对应环境/产物，缺什么再按 setup 补齐、已存在则复用或激活**；
      - 若命令超时未结束（仍在跑长任务或等待 `[y/N]` / REPL 交互输入），**会话不会终止**：可用 `machine.terminal_send` 发送交互文本（配合 `append_newline=true`）或 `signal="ctrl_c"` 中断，或用免审批的 `machine.terminal_read(cursor=next_cursor)` 增量拉取输出；
      - 可随时用免审批的 `machine.terminal_list` 查看当前活跃会话，排查结束后请调用 `machine.terminal_close` 回收终端与子进程树；
    - 单次无状态短命令（或旧版 PZAgent 提示暂不支持托管终端时）可回退使用 `machine.exec`。
@@ -290,22 +290,25 @@ const BUILTIN_REF_MACHINE_DIAG: &str = r#"# 测试机远程排障手册（PZAgen
 
 const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
 
-1. 排查失败任务时按以下顺序取证：
+1. 排查失败任务时按以下顺序取证（**务必先理解任务的完整运行方式**）：
    - `execution.get(task_id)` 查看总体状态、失败数、报告链接，以及该任务关联的：
-     - `project`（项目仓库、绑定机器、`workspace_subdir` 工作区子目录名）；
-     - `allocations`（实际执行该任务的机器码与在线状态）；
-     - `machine_templates`（对应超融合机器模板、源模板机与已克隆测试机列表）；
-     - `framework_execution`（已合并项目覆写后的框架实际运行命令 `resolved_commands[].run_command`、`run_shell`、`workdir`、`env`/`run_env`、`retry_config` 及 `reproduce_hint`）；如需单独查其他框架配方可调 `framework.get(name, project_id)`。
+     - **`execution_pipeline`（最核心，默认始终完整返回）**：包含驱动框架 `driver_framework`、项目仓库与分支 `repository`/`branch`、项目相对工作目录 `effective_cwd_relative`、合并后的任务前脚本 `setup`（`shell`/`command`/`env`，含所有前置环境准备动作）及 `template_pre_clone`、驱动命令 `run.command_by_os`、框架 CLI 筛选参数列表 `run.framework_params`、`run.task_params`、`run.retry_config`、`stages` 执行顺序与 `strict_rules` 红线；
+     - `project`（项目仓库、绑定机器、`workspace_subdir`）、`allocations`（实际执行机器与在线状态）、`machine_templates`（对应超融合机器模板与克隆机）、`framework_execution`（详细框架配方）；如需查其他框架可调 `framework.get(name, project_id)`。
    - 若失败用例数量较多，先用 `analytics_query(dataset="task_cases", filters=[{"member":"task_id","operator":"equals","values":[task_id]},{"member":"status","operator":"in","values":["failed","error"]}], dimensions=["error_type","machine_code"], measures=["count"])` 聚合定位高频报错类别与问题机器，再按需用 `execution.cases(task_id, status="failed", machine_code=..., case_key=...)` 分页抽样查看具体报错；
    - `execution.logs(task_id, machine_code=..., keyword=...)` 优先带 `keyword` / `is_regex` 精准检索报错行与上下文，或无 `keyword` 时查看尾部日志；
    - 若工具输出超长自动落盘为 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment` 检索，历史附件可用 `list_attachments` 找回；
    - 必要时联动 `machine.file_glob` / `machine.file_grep` / `machine.file_read` / `machine.screenshot` 查看测试机现场。
-2. **排障机锁定、按模板克隆与释放规范 + 使用框架运行命令复现单条/局部用例**：
+2. **排障机锁定、项目目录与前置环境 setup 核查、驱动框架复现规范（严禁回退为 `pytest`）**：
    - **获取并锁定排障机**：不要直接对正在调度池中的机器下手，统一先调用 `machine.diagnostic_acquire(task_id=...)`（必要时可传 `machine_code` / `vm_template_id` / `ttl_minutes`）：
      - 若任务对应的原机器仍在线且空闲，会自动将其置入**维护模式**防止新测试任务派发干扰；
      - 若对应机器已销毁、离线或忙碌，会自动按任务/任务模板对应的超融合模板机克隆 1 台限时排障机（**不受模板最大克隆数上限影响，仍严格受超融合资源墙影响**，上线自动进维护模式并强制绑定超时自动销毁倒计时，防止遗忘泄漏；若还在克隆中可用 `machine.diagnostic_status(operation_id=...)` 轮询）；
-   - 先用 `machine.file_list` 确认测试机上 PZAgent workspace 下的 `<project.workspace_subdir>` 及 `framework_execution.workdir` 实际路径；
-   - 通过持久化交互终端（`machine.terminal_open` + `machine.terminal_exec`，必要时配合 `machine.terminal_send`/`machine.terminal_read`，完成后 `machine.terminal_close`；旧版 Agent 回退 `machine.exec`）执行复现时，**必须基于 `framework_execution.resolved_commands[].run_command`（配合对应的 `run_shell`、`cwd`、`env`/`run_env` 和任务参数）**，并结合 `retry_config.target_param` 或该框架原生的单用例过滤参数定向复现目标 `case_key`，禁止脱离框架配置手写不匹配的命令；
+   - **进入任务对应项目目录**：先核对 `execution_pipeline.effective_cwd_relative`（对应测试机 PZAgent workspace 下的 `<workspace_subdir>/<framework_workdir>`）：
+     - 若原机器已存在该项目目录，直接 `machine.terminal_open(machine_code, shell=..., cwd=effective_cwd_relative)` 进入；
+     - 若新克隆的排障机上尚无 `<workspace_subdir>`，先打开终端在 workspace 根目录执行 `git clone <repository> <workspace_subdir>` 并 `git checkout <branch>`，再 `cd` 进入 `effective_cwd_relative`；严禁在 workspace 根目录或临时目录直接跑用例；
+   - **先理解任务前置 setup 动作，先检查现场有没有、再动手**：在项目目录的持久化交互终端中，通读 `execution_pipeline.setup`（及 `template_pre_clone`）明确前置做了哪些环境准备（不限于虚拟环境，可能包括虚拟环境/工具链、依赖安装、配置生成、环境变量、本地服务、测试数据等）；**先逐项检查排障机现场是否已具备**：缺什么就按 `setup` 补齐执行，已存在则直接复用并在当前终端会话中激活/加载，确认驱动命令（如 `markrunner`）与所需环境已就绪；
+   - **严格使用任务驱动框架复现（严禁回退为 `pytest`）**：
+     - 必须严格基于 `execution_pipeline.run.command_by_os[].run_command`（配合对应的 `run_shell`、`env`/`run_env` 与 `run.task_params`），并结合 `run.framework_params`（如 `-p`/`-k`/`-m` 等）或 `run.retry_config.target_param` 定向筛选单条 `case_key` 执行（单机复现可去除平台分布式专用参数如 `--testx-allure-shard`；不确定参数时可执行 `<driver> run --help` 核对）；
+     - **红线**：当 `execution_pipeline.driver_framework` 不是 `pytest`（例如 `markrunner`）时，**严禁改用 `pytest` / `python -m pytest` / `unittest` 替代驱动框架执行用例**！若驱动命令报错或找不到，请排查前置 `setup` 环境准备、依赖/PATH 与工作目录，绝不要降级到 `pytest`；
    - **排查完成后必须释放机器**：无论使用原机还是新克隆机，排查完毕务必调用 `machine.diagnostic_release(machine_code=...)`——如果是克隆机（`hci_is_cloned=true`）将自动彻底销毁超融合 VM 释放资源，如果是常驻机将自动退出维护模式恢复正常调度；
    - **交付可下载纯文本成果**：若生成了修复补丁（如 `git diff` 得到的 `.patch`）、失败用例汇总 `.csv`、排查报告 `.md` 或复现脚本，请调用 `create_downloadable_file(filename, content, description)` 在对话界面直接展示预览与一键下载卡片；
    - 若会话处于 `Bypass` 权限模式，排障机/终端/写命令都会直接作为工具执行并返回输出，无需审批卡片；处于 `Request Review` 模式时会弹出审批卡片等待用户确认；

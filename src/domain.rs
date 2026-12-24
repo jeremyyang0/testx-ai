@@ -207,6 +207,10 @@ pub struct AiSessionRecord {
     pub permission_mode: String,
     pub parent_session_id: Option<String>,
     pub is_archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_at: Option<DateTime<Utc>>,
     pub last_seq: i64,
     pub message_count: i32,
     pub created_at: DateTime<Utc>,

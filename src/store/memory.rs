@@ -188,6 +188,21 @@ impl AiStore for MemoryAiStore {
             .ok_or(StoreError::NotFound)
     }
 
+    async fn get_session_by_share_token(&self, token: &str) -> StoreResult<AiSessionRecord> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Err(StoreError::NotFound);
+        }
+        self.inner
+            .read()
+            .unwrap()
+            .sessions
+            .values()
+            .find(|s| s.share_token.as_deref() == Some(tok))
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
     async fn upsert_session(&self, mut session: AiSessionRecord) -> StoreResult<AiSessionRecord> {
         let mut g = self.inner.write().unwrap();
         if session.id.is_empty() {

@@ -133,6 +133,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/ai/workspace/sessions/{id}/compact", post(ws_session_compact))
         .route("/api/v1/ai/workspace/sessions/{id}/export", get(ws_session_export))
         .route(
+            "/api/v1/ai/workspace/sessions/{id}/share",
+            post(ws_session_share_create).delete(ws_session_share_revoke),
+        )
+        .route(
             "/api/v1/ai/workspace/sessions/{id}/entries/{entry_id}/images/{index}",
             get(ws_session_entry_image),
         )
@@ -181,11 +185,27 @@ pub fn build_router(state: AppState) -> Router {
             delete(ws_delete_attachment),
         );
 
+    let public_share_routes = Router::new()
+        .route("/api/v1/ai/public/shares/{token}", get(public_share_get))
+        .route(
+            "/api/v1/ai/public/shares/{token}/export",
+            get(public_share_export),
+        )
+        .route(
+            "/api/v1/ai/public/shares/{token}/entries/{entry_id}/images/{index}",
+            get(public_share_entry_image),
+        )
+        .route(
+            "/api/v1/ai/public/shares/{token}/attachments/{id}/content",
+            get(public_share_attachment_content),
+        );
+
     Router::new()
         .route("/healthz", get(healthz))
         .merge(gateway_routes)
         .merge(admin_routes)
         .merge(workspace_routes)
+        .merge(public_share_routes)
         .merge(crate::knowledge::httpapi::knowledge_routes())
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
@@ -1190,6 +1210,8 @@ async fn ws_create_session(
             permission_mode: perm_mode,
             parent_session_id: None,
             is_archived: false,
+            share_token: None,
+            shared_at: None,
             last_seq: 0,
             message_count: 0,
             created_at: Utc::now(),
@@ -1500,6 +1522,161 @@ async fn ws_session_export(
         )
         .body(Body::from(md))
         .unwrap())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateShareRequest {
+    #[serde(default)]
+    regenerate: bool,
+}
+
+async fn ws_session_share_create(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path(id): Path<String>,
+    body: Option<Json<CreateShareRequest>>,
+) -> ApiResult<Json<Value>> {
+    let mut sess = load_owned_session(&state, &id, &ident).await?;
+    let regenerate = body.map(|Json(r)| r.regenerate).unwrap_or(false);
+    let token = if !regenerate {
+        if let Some(existing) = sess
+            .share_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            existing.to_string()
+        } else {
+            let tok = Uuid::new_v4().simple().to_string();
+            sess.share_token = Some(tok.clone());
+            sess.shared_at = Some(Utc::now());
+            let saved = state
+                .store
+                .upsert_session(sess)
+                .await
+                .map_err(map_store_err)?;
+            sess = saved;
+            tok
+        }
+    } else {
+        let tok = Uuid::new_v4().simple().to_string();
+        sess.share_token = Some(tok.clone());
+        sess.shared_at = Some(Utc::now());
+        let saved = state
+            .store
+            .upsert_session(sess)
+            .await
+            .map_err(map_store_err)?;
+        sess = saved;
+        tok
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": sess.id,
+        "share_token": token,
+        "shared_at": sess.shared_at,
+        "share_path": format!("/share/ai/{token}"),
+    })))
+}
+
+async fn ws_session_share_revoke(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let mut sess = load_owned_session(&state, &id, &ident).await?;
+    sess.share_token = None;
+    sess.shared_at = None;
+    let _ = state
+        .store
+        .upsert_session(sess)
+        .await
+        .map_err(map_store_err)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn load_shared_session(state: &AppState, token: &str) -> ApiResult<AiSessionRecord> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return Err(err_resp(StatusCode::NOT_FOUND, "分享链接不存在或已失效"));
+    }
+    state
+        .store
+        .get_session_by_share_token(tok)
+        .await
+        .map_err(|_| err_resp(StatusCode::NOT_FOUND, "分享链接不存在或已失效"))
+}
+
+async fn public_share_get(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let sess = load_shared_session(&state, &token).await?;
+    let view = state
+        .orchestrator
+        .get_shared_session_view(&sess, token.trim())
+        .await
+        .map_err(|m| err_resp(StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    Ok(Json(view))
+}
+
+async fn public_share_export(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> ApiResult<Response<Body>> {
+    let sess = load_shared_session(&state, &token).await?;
+    let md = state
+        .orchestrator
+        .export_markdown(&sess)
+        .await
+        .map_err(|m| err_resp(StatusCode::INTERNAL_SERVER_ERROR, m))?;
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8");
+    let fname = format!("{}.md", if sess.title.trim().is_empty() { "session" } else { sess.title.trim() });
+    if let Some(cd) = build_content_disposition("attachment", &fname) {
+        builder = builder.header(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(builder.body(Body::from(md)).unwrap())
+}
+
+async fn public_share_entry_image(
+    State(state): State<AppState>,
+    Path((token, entry_id, index)): Path<(String, String, usize)>,
+) -> ApiResult<Response<Body>> {
+    let sess = load_shared_session(&state, &token).await?;
+    let (mime, bytes) = state
+        .orchestrator
+        .read_entry_image(&sess, &entry_id, index)
+        .await
+        .map_err(|m| err_resp(StatusCode::NOT_FOUND, m))?;
+    let ct = HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("image/png"));
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(bytes))
+        .unwrap())
+}
+
+async fn public_share_attachment_content(
+    State(state): State<AppState>,
+    Path((token, id)): Path<(String, String)>,
+    Query(q): Query<AttachmentContentQuery>,
+) -> ApiResult<Response<Body>> {
+    let sess = load_shared_session(&state, &token).await?;
+    let rec = state.store.get_attachment(&id).await.map_err(map_store_err)?;
+    if rec.session_id != sess.id {
+        return Err(err_resp(StatusCode::NOT_FOUND, "附件不存在或不属于该分享会话"));
+    }
+    serve_attachment_response(
+        &state,
+        &rec,
+        query_flag_truthy(q.download.as_deref()),
+        "public, max-age=3600",
+    )
+    .await
 }
 
 // --- 审批卡片联动（透传 testx-ng 并把结果记录为会话 `platform_action` 自定义条目） ---
@@ -1987,7 +2164,14 @@ async fn ws_session_entry_image(
 #[derive(Debug, Default, Deserialize)]
 struct AttachmentContentQuery {
     #[serde(default)]
-    download: Option<bool>,
+    download: Option<String>,
+}
+
+fn query_flag_truthy(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
 }
 
 fn build_content_disposition(disposition: &str, filename: &str) -> Option<HeaderValue> {
@@ -2019,19 +2203,15 @@ fn build_content_disposition(disposition: &str, filename: &str) -> Option<Header
     HeaderValue::from_str(&val).ok()
 }
 
-async fn ws_attachment_content(
-    State(state): State<AppState>,
-    Extension(ident): Extension<RequestIdentity>,
-    Path(id): Path<String>,
-    Query(q): Query<AttachmentContentQuery>,
+async fn serve_attachment_response(
+    state: &AppState,
+    rec: &AttachmentRecord,
+    download: bool,
+    cache_control: &'static str,
 ) -> ApiResult<Response<Body>> {
-    let rec = state.store.get_attachment(&id).await.map_err(map_store_err)?;
-    if rec.user_id != ident.user_id && !ident.is_superuser {
-        return Err(err_resp(StatusCode::FORBIDDEN, "无权访问他人附件"));
-    }
     let bytes = state
         .attachments
-        .read_bytes(&rec)
+        .read_bytes(rec)
         .await
         .map_err(|m| err_resp(StatusCode::NOT_FOUND, m))?;
     let ct_raw = if rec.kind == "text" && !rec.mime_type.to_ascii_lowercase().contains("charset=") {
@@ -2044,16 +2224,31 @@ async fn ws_attachment_content(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ct)
-        .header(header::CACHE_CONTROL, "private, max-age=3600");
-    let disp_kind = if q.download.unwrap_or(false) {
-        "attachment"
-    } else {
-        "inline"
-    };
+        .header(header::CACHE_CONTROL, cache_control);
+    let disp_kind = if download { "attachment" } else { "inline" };
     if let Some(cd) = build_content_disposition(disp_kind, &rec.filename) {
         builder = builder.header(header::CONTENT_DISPOSITION, cd);
     }
     Ok(builder.body(Body::from(bytes)).unwrap())
+}
+
+async fn ws_attachment_content(
+    State(state): State<AppState>,
+    Extension(ident): Extension<RequestIdentity>,
+    Path(id): Path<String>,
+    Query(q): Query<AttachmentContentQuery>,
+) -> ApiResult<Response<Body>> {
+    let rec = state.store.get_attachment(&id).await.map_err(map_store_err)?;
+    if rec.user_id != ident.user_id && !ident.is_superuser {
+        return Err(err_resp(StatusCode::FORBIDDEN, "无权访问他人附件"));
+    }
+    serve_attachment_response(
+        &state,
+        &rec,
+        query_flag_truthy(q.download.as_deref()),
+        "private, max-age=3600",
+    )
+    .await
 }
 
 async fn ws_delete_attachment(

@@ -45,6 +45,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0006_raise_agent_tool_limits.sql",
         include_str!("../../migrations/0006_raise_agent_tool_limits.sql"),
     ),
+    (
+        "0007_session_sharing.sql",
+        include_str!("../../migrations/0007_session_sharing.sql"),
+    ),
 ];
 
 #[async_trait]
@@ -76,6 +80,7 @@ pub trait AiStore: Send + Sync {
         include_archived: bool,
     ) -> StoreResult<Vec<AiSessionRecord>>;
     async fn get_session(&self, id: &str) -> StoreResult<AiSessionRecord>;
+    async fn get_session_by_share_token(&self, token: &str) -> StoreResult<AiSessionRecord>;
     async fn upsert_session(&self, session: AiSessionRecord) -> StoreResult<AiSessionRecord>;
     async fn delete_session(&self, id: &str) -> StoreResult<()>;
     async fn append_session_mutations(

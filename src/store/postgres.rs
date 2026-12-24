@@ -131,6 +131,13 @@ fn scan_session(row: &PgRow) -> StoreResult<AiSessionRecord> {
         permission_mode: normalize_permission_mode(&raw_pm),
         parent_session_id: row.try_get("parent_session_id").map_err(map_pg_err)?,
         is_archived: row.try_get("is_archived").map_err(map_pg_err)?,
+        share_token: row
+            .try_get::<Option<String>, _>("share_token")
+            .unwrap_or(None)
+            .filter(|s| !s.trim().is_empty()),
+        shared_at: row
+            .try_get::<Option<DateTime<Utc>>, _>("shared_at")
+            .unwrap_or(None),
         last_seq: row.try_get("last_seq").map_err(map_pg_err)?,
         message_count: row.try_get("message_count").map_err(map_pg_err)?,
         created_at: row.try_get("created_at").map_err(map_pg_err)?,
@@ -509,17 +516,39 @@ impl AiStore for PostgresAiStore {
         scan_session(&row)
     }
 
+    async fn get_session_by_share_token(&self, token: &str) -> StoreResult<AiSessionRecord> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Err(StoreError::NotFound);
+        }
+        let row = sqlx::query(
+            "SELECT * FROM ai.sessions WHERE share_token = $1 AND share_token IS NOT NULL AND share_token <> ''",
+        )
+        .bind(tok)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_pg_err)?;
+        scan_session(&row)
+    }
+
     async fn upsert_session(&self, mut session: AiSessionRecord) -> StoreResult<AiSessionRecord> {
         if session.id.is_empty() {
             session.id = Uuid::new_v4().to_string();
         }
         let perm_mode = normalize_permission_mode(&session.permission_mode);
+        let share_token = session
+            .share_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let row = sqlx::query(
             r#"
             INSERT INTO ai.sessions (
                 id, user_id, username, project_id, title, model_id, thinking_level,
-                permission_mode, parent_session_id, is_archived, last_seq, message_count, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
+                permission_mode, parent_session_id, is_archived, share_token, shared_at,
+                last_seq, message_count, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW())
             ON CONFLICT (id) DO UPDATE SET
                 project_id = EXCLUDED.project_id,
                 title = EXCLUDED.title,
@@ -527,6 +556,8 @@ impl AiStore for PostgresAiStore {
                 thinking_level = EXCLUDED.thinking_level,
                 permission_mode = EXCLUDED.permission_mode,
                 is_archived = EXCLUDED.is_archived,
+                share_token = EXCLUDED.share_token,
+                shared_at = EXCLUDED.shared_at,
                 last_seq = GREATEST(ai.sessions.last_seq, EXCLUDED.last_seq),
                 message_count = EXCLUDED.message_count,
                 updated_at = NOW()
@@ -543,6 +574,8 @@ impl AiStore for PostgresAiStore {
         .bind(&perm_mode)
         .bind(&session.parent_session_id)
         .bind(session.is_archived)
+        .bind(&share_token)
+        .bind(session.shared_at)
         .bind(session.last_seq)
         .bind(session.message_count)
         .fetch_one(&self.pool)

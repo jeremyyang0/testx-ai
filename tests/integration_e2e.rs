@@ -1655,3 +1655,291 @@ async fn subagent_tool_runs_isolated_child_and_enforces_readonly() {
         "expected subagent summary returned to parent: {sub_tool_msg}"
     );
 }
+
+#[tokio::test]
+async fn public_session_share_link_allows_anonymous_read_export_scoped_attachment_and_revocation() {
+    let mock_llm = spawn_router(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let chunk = json!({
+                "id": "chatcmpl-share",
+                "object": "chat.completion.chunk",
+                "model": "mock-chat",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": "排查结论：已定位超时原因。" },
+                    "finish_reason": null
+                }]
+            });
+            let done = json!({
+                "id": "chatcmpl-share",
+                "object": "chat.completion.chunk",
+                "model": "mock-chat",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32 }
+            });
+            let body = format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+        }),
+    ))
+    .await;
+
+    let mock_core = spawn_router(Router::new().route(
+        "/api/v1/commands/actions",
+        get(|| async { Json(json!({ "items": [] })) }),
+    ))
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn AiStore> = Arc::new(MemoryAiStore::new());
+    let gateway = Arc::new(ModelGateway::new(Arc::clone(&store), "share-secret"));
+    let attachments = Arc::new(AttachmentService::new(
+        Arc::clone(&store),
+        tmp_dir.path().to_path_buf(),
+        24,
+        String::new(),
+        String::new(),
+    ));
+    let core_client = TestXCoreClient::new(&mock_core);
+    let kb_store: Arc<dyn KbStore> = Arc::new(MemoryKbStore::new());
+    let bm25 = Arc::new(TantivyBm25Index::open_in_ram().unwrap());
+    let knowledge = Arc::new(KnowledgeService::new(
+        kb_store,
+        Arc::clone(&gateway),
+        bm25,
+        tmp_dir.path().join("kb-share"),
+        "share-secret",
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ai_base = format!("http://{}", listener.local_addr().unwrap());
+    let internal_token = "tok-share-e2e".to_string();
+
+    let orchestrator = Arc::new(WorkspaceOrchestrator::new(
+        Arc::clone(&store),
+        Arc::clone(&gateway),
+        core_client.clone(),
+        Arc::clone(&attachments),
+        Arc::clone(&knowledge),
+        format!("{ai_base}/v1"),
+        internal_token.clone(),
+    ));
+    let app = build_router(AppState {
+        store: Arc::clone(&store),
+        gateway,
+        orchestrator,
+        attachments: Arc::clone(&attachments),
+        knowledge,
+        core_client,
+        mcp_client: RemoteMcpClient::new(),
+        internal_token: internal_token.clone(),
+        secret_key: "share-secret".into(),
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let owner_hdr = |rb: reqwest::RequestBuilder| {
+        rb.header("X-TestX-Internal-Token", &internal_token)
+            .header("X-TestX-User-Id", "owner-1")
+            .header("X-TestX-Username", "alice")
+            .header("X-TestX-Is-Superuser", "true")
+    };
+    let anon_hdr = |rb: reqwest::RequestBuilder| {
+        rb.header("X-TestX-Internal-Token", &internal_token)
+            .header("X-TestX-User-Id", "anonymous")
+            .header("X-TestX-Username", "anonymous")
+            .header("X-TestX-Is-Superuser", "false")
+    };
+
+    // 1) 创建模型与会话 A + 会话 B，并在 A 中完成一轮对话
+    let model: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/admin/models")))
+        .json(&json!({
+            "name": "share-mock",
+            "provider": "openai",
+            "model_type": "chat",
+            "model_id": "mock-chat",
+            "wire_api": "chat_completions",
+            "base_url": format!("{mock_llm}/v1"),
+            "api_key": "sk-share",
+            "is_default": true,
+            "is_enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let sess_a: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({ "title": "排查登录超时记录", "model_id": model["id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_a = sess_a["id"].as_str().unwrap().to_string();
+
+    let sess_b: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions")))
+        .json(&json!({ "title": "私有会话 B", "model_id": model["id"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_b = sess_b["id"].as_str().unwrap().to_string();
+
+    owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/prompt")))
+        .json(&json!({ "text": "为什么登录用例失败了？" }))
+        .send()
+        .await
+        .unwrap();
+
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let detail: Value = owner_hdr(client.get(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !detail["running"].as_bool().unwrap_or(true)
+            && detail["messages"].as_array().map(|a| a.len()).unwrap_or(0) >= 2
+        {
+            break;
+        }
+    }
+
+    // 为会话 A 和 B 各存一份附件，校验跨会话隔离
+    let att_a = attachments
+        .save_upload("owner-1", &sid_a, "fix.patch", "text/plain", b"--- a/x\n+++ b/x\n")
+        .await
+        .unwrap();
+    let att_b = attachments
+        .save_upload("owner-1", &sid_b, "secret.txt", "text/plain", b"TOP SECRET")
+        .await
+        .unwrap();
+
+    // 2) 非本人用户（非超管）不可为他人会话开启分享
+    let forbid = client
+        .post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share"))
+        .header("X-TestX-Internal-Token", &internal_token)
+        .header("X-TestX-User-Id", "other-user")
+        .header("X-TestX-Username", "bob")
+        .header("X-TestX-Is-Superuser", "false")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3) 拥有者开启分享（重复调用幂等返回同一 token）
+    let sh1: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok1 = sh1["share_token"].as_str().unwrap().to_string();
+    assert!(!tok1.is_empty());
+    assert_eq!(sh1["share_path"], format!("/share/ai/{tok1}"));
+
+    let sh1_again: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sh1_again["share_token"], tok1);
+
+    // 4) 匿名免鉴权读取公开分享视图、Markdown 导出与同会话附件下载
+    let pub_view: Value = anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok1}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_view["read_only"], true);
+    assert_eq!(pub_view["session"]["title"], "排查登录超时记录");
+    assert_eq!(pub_view["session"]["username"], "alice");
+    let msgs = pub_view["messages"].as_array().unwrap();
+    assert!(msgs.iter().any(|m| m["text"].as_str().unwrap_or("").contains("已定位超时原因")));
+
+    let export_resp = anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok1}/export")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), reqwest::StatusCode::OK);
+    let md = export_resp.text().await.unwrap();
+    assert!(md.contains("排查登录超时记录") && md.contains("已定位超时原因"));
+
+    let att_ok = anon_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/public/shares/{tok1}/attachments/{}/content?download=1",
+        att_a.id
+    )))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(att_ok.status(), reqwest::StatusCode::OK);
+    assert!(att_ok.text().await.unwrap().contains("+++ b/x"));
+
+    // 跨会话附件严格隔离：用会话 A 的 share_token 无法读取会话 B 的附件
+    let att_cross = anon_hdr(client.get(format!(
+        "{ai_base}/api/v1/ai/public/shares/{tok1}/attachments/{}/content",
+        att_b.id
+    )))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(att_cross.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5) 重置链接后旧 token 失效、新 token 可用
+    let sh2: Value = owner_hdr(client.post(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
+        .json(&json!({ "regenerate": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok2 = sh2["share_token"].as_str().unwrap().to_string();
+    assert_ne!(tok2, tok1);
+
+    let old_gone = anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok1}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_gone.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let new_ok = anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok2}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_ok.status(), reqwest::StatusCode::OK);
+
+    // 6) 停止分享后新 token 立即失效
+    let rev = owner_hdr(client.delete(format!("{ai_base}/api/v1/ai/workspace/sessions/{sid_a}/share")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), reqwest::StatusCode::OK);
+
+    let after_revoke = anon_hdr(client.get(format!("{ai_base}/api/v1/ai/public/shares/{tok2}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), reqwest::StatusCode::NOT_FOUND);
+}

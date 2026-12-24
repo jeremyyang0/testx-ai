@@ -498,6 +498,66 @@ impl WorkspaceOrchestrator {
         }))
     }
 
+    /// 构造免鉴权公开分享只读视图：
+    /// - 仅暴露激活主分支对话消息、截图/图表/可下载文件卡片与基础会话信息（不泄露内部 user_id / 审批编辑入口）；
+    /// - 将用户图片、测试机截屏与生成文件下载 URL 统一重写为绑定当前 `share_token` 的免鉴权公开路径。
+    pub async fn get_shared_session_view(
+        &self,
+        session: &AiSessionRecord,
+        share_token: &str,
+    ) -> Result<Value, String> {
+        let storage = DbSessionStorage::load_or_new(
+            Arc::clone(&self.store),
+            &session.id,
+            session.created_at.timestamp_millis(),
+        )
+        .await
+        .map_err(|e| format!("加载分享会话失败: {e}"))?;
+
+        let (mut messages, _, _, _) = project_session_view(&storage, &session.id).await?;
+        let agent_cfg = self.store.get_agent_config().await.unwrap_or_default();
+        let model_name = match session.model_id.as_deref() {
+            Some(mid) if !mid.trim().is_empty() => self
+                .store
+                .get_model(mid)
+                .await
+                .ok()
+                .map(|m| m.name),
+            _ => None,
+        };
+
+        for msg in &mut messages {
+            rewrite_urls_for_public_share(msg, &session.id, share_token);
+        }
+
+        let hub = self.hub_for(&session.id);
+        let mut cards = hub.cards_snapshot();
+        for card in &mut cards {
+            rewrite_urls_for_public_share(card, &session.id, share_token);
+        }
+
+        Ok(json!({
+            "read_only": true,
+            "share_token": share_token,
+            "export_url": format!("/api/v1/ai/public/shares/{share_token}/export"),
+            "session": {
+                "id": session.id,
+                "title": session.title,
+                "username": session.username,
+                "agent_name": if agent_cfg.name.trim().is_empty() { "小测" } else { agent_cfg.name.trim() },
+                "model_name": model_name,
+                "thinking_level": session.thinking_level,
+                "message_count": session.message_count,
+                "shared_at": session.shared_at,
+                "created_at": session.created_at,
+                "updated_at": session.updated_at,
+            },
+            "running": hub.is_running(),
+            "messages": messages,
+            "cards": cards,
+        }))
+    }
+
     /// 启动新一轮对话（立即返回 `accepted`，实际推理与工具执行在后台异步流式推进）。
     pub async fn start_prompt(
         self: &Arc<Self>,
@@ -1134,6 +1194,8 @@ impl WorkspaceOrchestrator {
                 permission_mode: source.permission_mode.clone(),
                 parent_session_id: Some(source.id.clone()),
                 is_archived: false,
+                share_token: None,
+                shared_at: None,
                 last_seq: 0,
                 message_count: source.message_count,
                 created_at: Utc::now(),
@@ -1746,6 +1808,61 @@ async fn project_session_view(
         .collect();
 
     Ok((messages, tree_nodes, active_leaf, branch))
+}
+
+fn rewrite_urls_for_public_share(val: &mut Value, session_id: &str, share_token: &str) {
+    let entry_prefix = format!("/api/v1/ai/workspace/sessions/{session_id}/entries/");
+    let public_entry_prefix = format!("/api/v1/ai/public/shares/{share_token}/entries/");
+    let att_prefix = "/api/v1/ai/workspace/attachments/";
+    let public_att_prefix = format!("/api/v1/ai/public/shares/{share_token}/attachments/");
+    rewrite_urls_walk(
+        val,
+        &entry_prefix,
+        &public_entry_prefix,
+        att_prefix,
+        &public_att_prefix,
+    );
+}
+
+fn rewrite_urls_walk(
+    val: &mut Value,
+    entry_prefix: &str,
+    public_entry_prefix: &str,
+    att_prefix: &str,
+    public_att_prefix: &str,
+) {
+    match val {
+        Value::String(s) => {
+            if let Some(rest) = s.strip_prefix(entry_prefix) {
+                *s = format!("{public_entry_prefix}{rest}");
+            } else if let Some(rest) = s.strip_prefix(att_prefix) {
+                *s = format!("{public_att_prefix}{rest}");
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                rewrite_urls_walk(
+                    item,
+                    entry_prefix,
+                    public_entry_prefix,
+                    att_prefix,
+                    public_att_prefix,
+                );
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                rewrite_urls_walk(
+                    v,
+                    entry_prefix,
+                    public_entry_prefix,
+                    att_prefix,
+                    public_att_prefix,
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 fn entry_kind_label(entry: &Entry) -> &'static str {

@@ -259,9 +259,9 @@ const BUILTIN_SKILL_MD: &str = r#"# TestX NG 业务流程与排障导航
 ## 全局铁律
 1. **先查后写**：执行任何业务动作前先用 `capability_search` → `capability_describe` → `capability_invoke`。
 2. **读写审批分级**：
-   - 只读诊断（`machine.file_list`、`machine.file_glob`、`machine.file_grep`、`machine.file_read`、`machine.screenshot`、`execution.*`、`framework.*`、`analytics.*`）始终免审批直接执行；
-   - 在 `Request Review` 模式下，写入与 Shell 命令（`machine.exec`、`machine.file_write`、`machine.file_edit`、`execution.create` 等）调用 `capability_invoke` 后仅生成**审批卡片**，在用户点击确认前严禁声称已完成；
-   - 在 `Bypass` 模式下，写入与 Shell 命令调用 `capability_invoke` 会**不生成审批卡片、直接作为工具执行并返回真实结果**。
+   - 只读诊断（`machine.file_list`、`machine.file_glob`、`machine.file_grep`、`machine.file_read`、`machine.screenshot`、`machine.terminal_list`、`machine.terminal_read`、`machine.diagnostic_status`、`execution.*`、`framework.*`、`analytics.*`）与 `create_downloadable_file` 始终免审批直接执行；
+   - 在 `Request Review` 模式下，写入与排障机/终端/Shell 命令（`machine.diagnostic_acquire`、`machine.diagnostic_release`、`machine.terminal_open`、`machine.terminal_exec`、`machine.terminal_send`、`machine.terminal_close`、`machine.exec`、`machine.file_write`、`machine.file_edit`、`execution.create` 等）调用 `capability_invoke` 后仅生成**审批卡片**，在用户点击确认前严禁声称已完成；
+   - 在 `Bypass` 模式下，写入与排障机/终端/Shell 命令调用 `capability_invoke` 会**不生成审批卡片、直接作为工具执行并返回真实结果**。
 3. **高频状态与安全口径**：
    - `tasks.status = 'completed'` 仅代表执行结束，不等于全部通过，必须核对 `failed_cases` / `error_cases`；
    - 超融合托管测试机 `hci_power_state = 'stopped'` 且 `agent_status = 'offline'` 属于正常按需休眠态，并非故障；
@@ -277,10 +277,15 @@ const BUILTIN_REF_MACHINE_DIAG: &str = r#"# 测试机远程排障手册（PZAgen
 2. **定位文件**：已知大致目录用 `machine.file_list`；需在深层目录中找特定日志/报告时直接用 `machine.file_glob`（如 `pattern="**/*.log"`，按最新修改优先返回）；
 3. **检索与读日志/配置**：先用 `machine.file_grep` 在文件或目录中按关键词/正则定位报错行号与上下文，再按需用 `machine.file_read`（大日志文件传 `tail_lines=200` 或按命中行号 `offset_line`/`limit_lines` 精读），避免拉取整份大日志撑爆上下文；
 4. **界面现场排查**：桌面 UI 卡死或疑似弹窗阻塞时，直接调用 `machine.screenshot` 采集当前屏幕截图并结合视觉分析；
-5. **修复与验证**：
+5. **修复与交互终端验证**：
    - 局部改配置优先用 `machine.file_edit`（系统会自动先跑 `dry_run` 生成差异 Diff 展现在审批卡片上）；
    - 新建/整文件覆盖用 `machine.file_write`；
-   - 检查进程、网络或执行诊断命令用 `machine.exec`（优先使用只读命令如 `tasklist`/`ps`/`netstat`，审批卡片经用户确认后执行）。
+   - **持久化交互终端（推荐，体验等同直接在机器上操作终端）**：
+     - 先用 `machine.terminal_open(machine_code, shell?, cwd?)` 启动常驻伪终端（Windows ConPTY / Win7 兼容 Pipe / Linux POSIX PTY），拿到 `session_id`；
+     - 用 `machine.terminal_exec(machine_code, session_id, command, timeout_seconds?)` 连续执行命令——完整保留 `cd`、环境变量、`venv`/`conda activate` 与真 TTY 行为，并自动剥离 ANSI 转义返回退出码和最新 `cwd`；
+     - 若命令超时未结束（仍在跑长任务或等待 `[y/N]` / REPL 交互输入），**会话不会终止**：可用 `machine.terminal_send` 发送交互文本（配合 `append_newline=true`）或 `signal="ctrl_c"` 中断，或用免审批的 `machine.terminal_read(cursor=next_cursor)` 增量拉取输出；
+     - 可随时用免审批的 `machine.terminal_list` 查看当前活跃会话，排查结束后请调用 `machine.terminal_close` 回收终端与子进程树；
+   - 单次无状态短命令（或旧版 PZAgent 提示暂不支持托管终端时）可回退使用 `machine.exec`。
 "#;
 
 const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
@@ -295,12 +300,16 @@ const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
    - `execution.logs(task_id, machine_code=..., keyword=...)` 优先带 `keyword` / `is_regex` 精准检索报错行与上下文，或无 `keyword` 时查看尾部日志；
    - 若工具输出超长自动落盘为 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment` 检索，历史附件可用 `list_attachments` 找回；
    - 必要时联动 `machine.file_glob` / `machine.file_grep` / `machine.file_read` / `machine.screenshot` 查看测试机现场。
-2. **使用框架运行命令复现与排查单条/局部用例**：
-   - 先从 `allocations` 或 `machine_templates[].cloned_machines` / `project.machine_codes` 中挑选一台 `agent_status == "online"` 且 `execution_status == "idle"` 的测试机（避免干扰 `busy` 机器或直接改动模板源机）；
+2. **排障机锁定、按模板克隆与释放规范 + 使用框架运行命令复现单条/局部用例**：
+   - **获取并锁定排障机**：不要直接对正在调度池中的机器下手，统一先调用 `machine.diagnostic_acquire(task_id=...)`（必要时可传 `machine_code` / `vm_template_id` / `ttl_minutes`）：
+     - 若任务对应的原机器仍在线且空闲，会自动将其置入**维护模式**防止新测试任务派发干扰；
+     - 若对应机器已销毁、离线或忙碌，会自动按任务/任务模板对应的超融合模板机克隆 1 台限时排障机（**不受模板最大克隆数上限影响，仍严格受超融合资源墙影响**，上线自动进维护模式并强制绑定超时自动销毁倒计时，防止遗忘泄漏；若还在克隆中可用 `machine.diagnostic_status(operation_id=...)` 轮询）；
    - 先用 `machine.file_list` 确认测试机上 PZAgent workspace 下的 `<project.workspace_subdir>` 及 `framework_execution.workdir` 实际路径；
-   - 通过 `machine.exec` 执行复现时，**必须基于 `framework_execution.resolved_commands[].run_command`（配合对应的 `run_shell`、`cwd`、`env`/`run_env` 和任务参数）**，并结合 `retry_config.target_param` 或该框架原生的单用例过滤参数定向复现目标 `case_key`，禁止脱离框架配置手写不匹配的命令；
-   - 若会话处于 `Bypass` 权限模式，`machine.exec` 会直接作为工具执行并返回输出，无需审批卡片；处于 `Request Review` 模式时会弹出审批卡片等待用户确认；
-   - **严禁在排查/分析任务时擅自重跑整个任务**：除非用户明确要求，禁止调用 `execution.retry(mode="full")`（或不传 `mode` 默认整任务重跑）、`template.run` 或新建全量任务 `execution.create`；单用例验证请走测试机 `machine.exec` 定向执行。
+   - 通过持久化交互终端（`machine.terminal_open` + `machine.terminal_exec`，必要时配合 `machine.terminal_send`/`machine.terminal_read`，完成后 `machine.terminal_close`；旧版 Agent 回退 `machine.exec`）执行复现时，**必须基于 `framework_execution.resolved_commands[].run_command`（配合对应的 `run_shell`、`cwd`、`env`/`run_env` 和任务参数）**，并结合 `retry_config.target_param` 或该框架原生的单用例过滤参数定向复现目标 `case_key`，禁止脱离框架配置手写不匹配的命令；
+   - **排查完成后必须释放机器**：无论使用原机还是新克隆机，排查完毕务必调用 `machine.diagnostic_release(machine_code=...)`——如果是克隆机（`hci_is_cloned=true`）将自动彻底销毁超融合 VM 释放资源，如果是常驻机将自动退出维护模式恢复正常调度；
+   - **交付可下载纯文本成果**：若生成了修复补丁（如 `git diff` 得到的 `.patch`）、失败用例汇总 `.csv`、排查报告 `.md` 或复现脚本，请调用 `create_downloadable_file(filename, content, description)` 在对话界面直接展示预览与一键下载卡片；
+   - 若会话处于 `Bypass` 权限模式，排障机/终端/写命令都会直接作为工具执行并返回输出，无需审批卡片；处于 `Request Review` 模式时会弹出审批卡片等待用户确认；
+   - **严禁在排查/分析任务时擅自重跑整个任务**：除非用户明确要求，禁止调用 `execution.retry(mode="full")`（或不传 `mode` 默认整任务重跑）、`template.run` 或新建全量任务 `execution.create`；单用例验证请走测试机交互终端或 `machine.exec` 定向执行。
 3. **复杂失败任务的并行子 Agent 协作**：
    - 当失败用例跨多台机器、多种错误类型，或需同时核查日志、代码与知识库时，可并行调用多个 `subagent` 工具（如日志分析子 Agent + 知识库查证子 Agent + Bypass 下单用例复现子 Agent），子 Agent 在独立上下文中完成后返回精炼结论，由主 Agent 统一归因汇总。
 4. 归因结论明确后，可调用 `execution.failure_handle` 提交归因；**仅当用户明确要求重跑时**才调用 `execution.retry`（优先按 `mode="selected"` 或 `mode="failed"` 缩小范围，除非用户明确指定整任务重跑）。

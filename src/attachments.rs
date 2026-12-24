@@ -573,6 +573,8 @@ fn guess_mime(ext: &str) -> &'static str {
         "gif" => "image/gif",
         "json" => "application/json",
         "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "patch" | "diff" => "text/x-diff",
         "md" | "markdown" => "text/markdown",
         "xml" => "application/xml",
         "yaml" | "yml" => "application/yaml",
@@ -580,8 +582,9 @@ fn guess_mime(ext: &str) -> &'static str {
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "txt" | "log" | "py" | "rs" | "ts" | "tsx" | "js" | "sh" | "bat" | "ps1" | "ini"
-        | "toml" | "cfg" | "conf" | "sql" | "html" | "css" => "text/plain",
+        "txt" | "log" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "sh" | "bat" | "ps1"
+        | "ini" | "toml" | "cfg" | "conf" | "sql" | "html" | "css" | "go" | "java" | "c"
+        | "cpp" | "h" | "hpp" | "vue" | "rb" | "php" | "properties" | "env" => "text/plain",
         _ => "application/octet-stream",
     }
 }
@@ -609,16 +612,33 @@ fn classify_kind(mime: &str, ext: &str) -> &'static str {
                 | "cfg"
                 | "conf"
                 | "csv"
+                | "tsv"
+                | "patch"
+                | "diff"
                 | "xml"
+                | "html"
+                | "css"
                 | "py"
                 | "rs"
                 | "ts"
                 | "tsx"
                 | "js"
+                | "jsx"
                 | "sh"
                 | "bat"
                 | "ps1"
                 | "sql"
+                | "go"
+                | "java"
+                | "c"
+                | "cpp"
+                | "h"
+                | "hpp"
+                | "vue"
+                | "rb"
+                | "php"
+                | "properties"
+                | "env"
         )
     {
         return "text";

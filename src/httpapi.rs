@@ -1984,10 +1984,46 @@ async fn ws_session_entry_image(
         .unwrap())
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AttachmentContentQuery {
+    #[serde(default)]
+    download: Option<bool>,
+}
+
+fn build_content_disposition(disposition: &str, filename: &str) -> Option<HeaderValue> {
+    let ascii_fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if ascii_fallback.trim_matches('_').is_empty() {
+        "download.txt".to_string()
+    } else {
+        ascii_fallback
+    };
+    let mut encoded = String::with_capacity(filename.len() * 3);
+    for b in filename.as_bytes() {
+        let ch = *b as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            encoded.push(ch);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    let val = format!("{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}");
+    HeaderValue::from_str(&val).ok()
+}
+
 async fn ws_attachment_content(
     State(state): State<AppState>,
     Extension(ident): Extension<RequestIdentity>,
     Path(id): Path<String>,
+    Query(q): Query<AttachmentContentQuery>,
 ) -> ApiResult<Response<Body>> {
     let rec = state.store.get_attachment(&id).await.map_err(map_store_err)?;
     if rec.user_id != ident.user_id && !ident.is_superuser {
@@ -1998,14 +2034,26 @@ async fn ws_attachment_content(
         .read_bytes(&rec)
         .await
         .map_err(|m| err_resp(StatusCode::NOT_FOUND, m))?;
-    let ct = HeaderValue::from_str(&rec.mime_type)
+    let ct_raw = if rec.kind == "text" && !rec.mime_type.to_ascii_lowercase().contains("charset=") {
+        format!("{}; charset=utf-8", rec.mime_type)
+    } else {
+        rec.mime_type.clone()
+    };
+    let ct = HeaderValue::from_str(&ct_raw)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    Ok(Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ct)
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
-        .body(Body::from(bytes))
-        .unwrap())
+        .header(header::CACHE_CONTROL, "private, max-age=3600");
+    let disp_kind = if q.download.unwrap_or(false) {
+        "attachment"
+    } else {
+        "inline"
+    };
+    if let Some(cd) = build_content_disposition(disp_kind, &rec.filename) {
+        builder = builder.header(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(builder.body(Body::from(bytes)).unwrap())
 }
 
 async fn ws_delete_attachment(

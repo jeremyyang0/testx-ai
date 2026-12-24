@@ -1773,6 +1773,244 @@ impl AgentTool for QueryAttachmentJsonTool {
     }
 }
 
+// 8d. create_downloadable_file（在服务器生成纯文本文件并在对话界面渲染可预览/下载卡片）
+const MAX_GENERATED_TEXT_FILE_BYTES: usize = 5 * 1024 * 1024;
+const GENERATED_FILE_PREVIEW_MAX_LINES: usize = 80;
+const GENERATED_FILE_PREVIEW_MAX_CHARS: usize = 4000;
+
+fn is_disallowed_binary_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "bin"
+            | "msi"
+            | "com"
+            | "scr"
+            | "sys"
+            | "drv"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "ico"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "mp4"
+            | "webm"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "wasm"
+            | "pyc"
+            | "class"
+            | "jar"
+            | "apk"
+            | "ipa"
+            | "iso"
+            | "img"
+            | "sqlite"
+            | "db"
+    )
+}
+
+fn plain_text_mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "patch" | "diff" => "text/x-diff; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "yaml" | "yml" => "application/yaml; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+pub struct CreateDownloadableFileTool {
+    ctx: ToolRuntimeContext,
+    schema: Tool,
+}
+
+impl CreateDownloadableFileTool {
+    pub fn new(ctx: ToolRuntimeContext) -> Self {
+        Self {
+            ctx,
+            schema: Tool {
+                name: "create_downloadable_file".into(),
+                description: "在服务器生成一份 UTF-8 纯文本文件（如修复补丁 `.patch`/`.diff`、分析汇总 `.csv`、排查报告 `.md`、脚本 `.py`/`.sh`/`.ps1`、配置 `.json`/`.yaml`/`.txt` 等），并在对话界面直接渲染带预览与一键下载按钮的文件卡片供用户下载。仅支持纯文本，单文件最大 5 MiB；`.csv` 默认自动添加 UTF-8 BOM 防止 Windows Excel 乱码。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "filename": { "type": "string", "description": "文件名（含后缀），例如 fix_login_timeout.patch、failed_cases_summary.csv、triage_report.md" },
+                        "content": { "type": "string", "description": "完整 UTF-8 纯文本内容" },
+                        "description": { "type": "string", "description": "可选：一句话说明文件用途，展示在对话卡片上" },
+                        "utf8_bom": { "type": "boolean", "description": "可选：是否写入 UTF-8 BOM（.csv 留空时默认 true 以兼容 Excel 中文打开，其余格式默认 false）" }
+                    },
+                    "required": ["filename", "content"]
+                })
+                .into(),
+                constrained_sampling: None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTool for CreateDownloadableFileTool {
+    fn schema(&self) -> &Tool {
+        &self.schema
+    }
+    fn label(&self) -> &str {
+        "生成可下载文件"
+    }
+    async fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: Value,
+        _signal: CancellationToken,
+        _on_update: Arc<dyn Fn(ToolResultPartial) + Send + Sync>,
+    ) -> Result<AgentToolResult, AgentError> {
+        let raw_name = params["filename"].as_str().unwrap_or("").trim();
+        if raw_name.is_empty() {
+            return Err(AgentError::Tool("filename 不能为空".to_string()));
+        }
+        let base_name = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if base_name.is_empty() || base_name == "." || base_name == ".." {
+            return Err(AgentError::Tool("filename 不合法".to_string()));
+        }
+        let ext = std::path::Path::new(base_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_disallowed_binary_extension(&ext) {
+            return Err(AgentError::Tool(format!(
+                "仅允许生成纯文本文件，不支持扩展名 `.{ext}`"
+            )));
+        }
+
+        let Some(content) = params["content"].as_str() else {
+            return Err(AgentError::Tool("content 必须为纯文本字符串".to_string()));
+        };
+        if content.is_empty() {
+            return Err(AgentError::Tool("content 不能为空".to_string()));
+        }
+        if content.as_bytes().contains(&0) {
+            return Err(AgentError::Tool(
+                "检测到 NUL 二进制字节，仅允许生成纯文本文件".to_string(),
+            ));
+        }
+
+        let add_bom = params
+            .get("utf8_bom")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| ext == "csv");
+        let mut bytes = Vec::with_capacity(content.len() + if add_bom { 3 } else { 0 });
+        if add_bom && !content.starts_with('\u{feff}') {
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        }
+        bytes.extend_from_slice(content.as_bytes());
+        if bytes.len() > MAX_GENERATED_TEXT_FILE_BYTES {
+            return Err(AgentError::Tool(format!(
+                "纯文本文件超出上限（最大 {} MiB，当前 {} 字节）",
+                MAX_GENERATED_TEXT_FILE_BYTES / (1024 * 1024),
+                bytes.len()
+            )));
+        }
+
+        let mime = plain_text_mime_for_ext(&ext);
+        let rec = self
+            .ctx
+            .attachments
+            .save_upload(
+                &self.ctx.user_id,
+                &self.ctx.session_id,
+                base_name,
+                mime,
+                &bytes,
+            )
+            .await
+            .map_err(AgentError::Tool)?;
+
+        let line_count = content.lines().count().max(1);
+        let preview_raw: String = content
+            .lines()
+            .take(GENERATED_FILE_PREVIEW_MAX_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let preview_chars: Vec<char> = preview_raw.chars().collect();
+        let preview_truncated =
+            line_count > GENERATED_FILE_PREVIEW_MAX_LINES || preview_chars.len() > GENERATED_FILE_PREVIEW_MAX_CHARS;
+        let preview: String = if preview_chars.len() > GENERATED_FILE_PREVIEW_MAX_CHARS {
+            preview_chars[..GENERATED_FILE_PREVIEW_MAX_CHARS].iter().collect()
+        } else {
+            preview_raw
+        };
+        let description = params["description"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(300)
+            .collect::<String>();
+
+        let content_url = format!("/api/v1/ai/workspace/attachments/{}/content", rec.id);
+        let download_url = format!("{content_url}?download=1");
+        let card = json!({
+            "attachment_id": rec.id,
+            "filename": rec.filename,
+            "description": description,
+            "mime_type": rec.mime_type,
+            "extension": ext,
+            "size_bytes": rec.size_bytes,
+            "line_count": line_count,
+            "preview": preview,
+            "preview_truncated": preview_truncated,
+            "content_url": content_url,
+            "download_url": download_url,
+            "expires_at": rec.expires_at,
+        });
+        (self.ctx.emit_event)("file_generated", card.clone());
+
+        let summary_text = format!(
+            "已在服务器生成可下载纯文本文件 `{}`（{} 字节，{} 行，attachment_id={}），并在对话界面展示了下载卡片。",
+            rec.filename, rec.size_bytes, line_count, rec.id
+        );
+        let details = json!({
+            "file_card": card,
+            "attachment_id": rec.id,
+            "filename": rec.filename,
+            "size_bytes": rec.size_bytes,
+            "line_count": line_count,
+            "download_url": download_url,
+        });
+        Ok(text_result(summary_text, details))
+    }
+}
+
 // ============================================================================
 // 知识库渐进式原生工具集（零嵌套 Agent，主模型直连）
 // ============================================================================
@@ -3006,5 +3244,128 @@ mod tests {
             .expect_err("slow tool must time out");
         let msg = err.to_string();
         assert!(msg.contains("slow_demo") && msg.contains("超时"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn create_downloadable_file_saves_patch_and_csv_with_bom_and_blocks_binaries() {
+        use crate::attachments::AttachmentService;
+        use crate::store::memory::MemoryAiStore;
+        use crate::testx_client::TestXCoreClient;
+
+        let tmp = std::env::temp_dir().join(format!("testx-ai-genfile-{}", Uuid::new_v4()));
+        let store: Arc<dyn crate::store::AiStore> = Arc::new(MemoryAiStore::new());
+        let attachments = Arc::new(AttachmentService::new(
+            Arc::clone(&store),
+            tmp.clone(),
+            24,
+            String::new(),
+            String::new(),
+        ));
+        let kb_store: Arc<dyn crate::knowledge::store::KbStore> =
+            Arc::new(crate::knowledge::store::MemoryKbStore::new());
+        let gateway = Arc::new(crate::gateway::ModelGateway::new(
+            Arc::clone(&store),
+            "secret-key",
+        ));
+        let bm25 = Arc::new(crate::knowledge::bm25::TantivyBm25Index::open_in_ram().unwrap());
+        let knowledge = Arc::new(crate::knowledge::KnowledgeService::new(
+            kb_store,
+            gateway,
+            bm25,
+            tmp.join("kb"),
+            "secret-key",
+        ));
+        let emitted: Arc<StdMutex<Vec<(String, Value)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        let ctx = ToolRuntimeContext {
+            session_id: "sess-gen-1".into(),
+            user_id: "u1".into(),
+            identity: RequestIdentity {
+                user_id: "u1".into(),
+                username: "tester".into(),
+                is_superuser: false,
+                delegated_auth: None,
+            },
+            permission_mode: "request_review".into(),
+            delegated_auth: None,
+            core_client: TestXCoreClient::new("http://127.0.0.1:1"),
+            store: Arc::clone(&store),
+            attachments: Arc::clone(&attachments),
+            knowledge,
+            active_skills: Vec::new(),
+            emit_event: Arc::new(move |ev, data| {
+                emitted_cb.lock().unwrap().push((ev.to_string(), data));
+            }),
+            pending_ui: Arc::new(Mutex::new(HashMap::new())),
+            parent_harness: Arc::new(StdMutex::new(None)),
+            readonly_child_scopes: Arc::new(StdMutex::new(HashSet::new())),
+            subagent_semaphore: Arc::new(Semaphore::new(4)),
+        };
+
+        let tool = CreateDownloadableFileTool::new(ctx);
+
+        // 1) 生成 .patch 文件并推送 file_generated 事件
+        let patch_res = tool
+            .execute(
+                "tc-1",
+                json!({
+                    "filename": "fix_login.patch",
+                    "content": "--- a/login.py\n+++ b/login.py\n@@ -1 +1 @@\n-timeout = 3\n+timeout = 15\n",
+                    "description": "修复登录超时配置"
+                }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect("create patch file");
+        let card = &patch_res.details["file_card"];
+        assert_eq!(card["filename"], "fix_login.patch");
+        assert_eq!(card["extension"], "patch");
+        assert!(card["download_url"].as_str().unwrap().ends_with("?download=1"));
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+        assert_eq!(emitted.lock().unwrap()[0].0, "file_generated");
+
+        // 2) 生成 .csv 文件默认带 UTF-8 BOM 方便 Excel 打开中文
+        let csv_res = tool
+            .execute(
+                "tc-2",
+                json!({
+                    "filename": "失败用例汇总.csv",
+                    "content": "用例,状态,原因\ntest_a,failed,超时\n"
+                }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect("create csv file");
+        let csv_id = csv_res.details["attachment_id"].as_str().unwrap();
+        let rec = store.get_attachment(csv_id).await.unwrap();
+        let raw = attachments.read_bytes(&rec).await.unwrap();
+        assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]), "csv must include UTF-8 BOM");
+
+        // 3) 拦截二进制扩展名与 NUL 字节
+        let bin_err = tool
+            .execute(
+                "tc-3",
+                json!({ "filename": "evil.exe", "content": "MZ" }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert!(bin_err.to_string().contains("纯文本"));
+
+        let nul_err = tool
+            .execute(
+                "tc-4",
+                json!({ "filename": "fake.txt", "content": "abc\u{0000}def" }),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert!(nul_err.to_string().contains("NUL"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

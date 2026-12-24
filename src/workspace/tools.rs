@@ -519,8 +519,9 @@ impl AgentTool for CapabilityInvokeTool {
                     } else {
                         self.ctx
                             .core_client
-                            .submit_command_form(
+                            .submit_command_form_with_session(
                                 self.ctx.delegated_auth.as_deref(),
+                                Some(self.ctx.session_id.as_str()),
                                 &cmd_id,
                                 &merged_val,
                             )
@@ -677,7 +678,12 @@ impl AgentTool for CapabilityInvokeTool {
                     } else {
                         self.ctx
                             .core_client
-                            .submit_command_form(self.ctx.delegated_auth.as_deref(), scid, &svals)
+                            .submit_command_form_with_session(
+                                self.ctx.delegated_auth.as_deref(),
+                                Some(self.ctx.session_id.as_str()),
+                                scid,
+                                &svals,
+                            )
                             .await
                     };
                     match call_res {
@@ -909,7 +915,12 @@ impl AgentTool for CapabilityInvokeTool {
             let mut res = self
                 .ctx
                 .core_client
-                .submit_command_form(self.ctx.delegated_auth.as_deref(), &cmd_id, &values)
+                .submit_command_form_with_session(
+                    self.ctx.delegated_auth.as_deref(),
+                    Some(self.ctx.session_id.as_str()),
+                    &cmd_id,
+                    &values,
+                )
                 .await
                 .map_err(|(_, m)| AgentError::Tool(m))?;
             if let Some(obj) = res.as_object_mut() {
@@ -3045,7 +3056,7 @@ impl AgentTool for SubagentTool {
         };
 
         let mode_rule = if effective_mode == "full" {
-            "当前子 Agent 处于全权限模式（Bypass）：允许直接调用 `machine.diagnostic_acquire` / `machine.terminal_open` / `machine.terminal_exec` / `machine.terminal_send` / `machine.terminal_close` / `machine.exec` / `machine.file_edit` 等工具完成单用例复现或诊断；复现前必须先读懂任务 `execution.get` 返回的 `execution_pipeline`（位于对应项目目录 `effective_cwd_relative`、先理解 `setup` 做了哪些环境准备动作并检查现场是否具备——缺失按 setup 补齐、已有则复用/激活、严格使用任务绑定驱动框架且非 pytest 框架严禁改用 pytest）；**严禁重跑整个测试任务**（`execution.retry` 默认/full、`template.run`、`execution.create`），除非下方任务目标明确转达了用户要求。"
+            "当前子 Agent 处于全权限模式（Bypass）：允许直接调用 `machine.diagnostic_acquire` / `machine.terminal_open` / `machine.terminal_exec` / `machine.terminal_send` / `machine.terminal_close` / `machine.exec` / `machine.file_edit` 等工具完成单用例复现或诊断；复现前必须先读懂任务 `execution.get` 返回的 `execution_pipeline`（位于对应项目目录 `effective_cwd_relative`、先理解 `setup` 做了哪些环境准备动作并检查现场是否具备——缺失按 setup 补齐、已有则复用/激活、严格使用任务绑定驱动框架且非 pytest 框架严禁改用 pytest）；排查具体用例失败时应按 `load_skill(slug=\"case-live-debugging\")` 像人一样先把代码运行到报错前一句停住恢复现场（可临时添加 `[AI_DEBUG]` 打印或交互断点+截屏），再执行报错语句观察真实失效瞬间，结束后清理临时调试代码，并仅在由本子 Agent 独立申请排障机时调用 `machine.diagnostic_release` 释放会话占用（克隆机无需主动销毁）；**严禁重跑整个测试任务**（`execution.retry` 默认/full、`template.run`、`execution.create`），除非下方任务目标明确转达了用户要求。"
         } else {
             "当前子 Agent 处于只读模式（readonly）：只允许执行只读查询、日志/文件检索、截屏、附件分析和知识库检索；严禁调用写操作命令。如需写操作，请在结论中给出明确建议供主 Agent 处理。"
         };

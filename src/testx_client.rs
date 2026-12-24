@@ -156,19 +156,34 @@ impl TestXCoreClient {
         command_id: &str,
         values: &Value,
     ) -> Result<Value, (u16, String)> {
+        self.submit_command_form_with_session(auth, None, command_id, values)
+            .await
+    }
+
+    /// Bypass 模式下免审批执行写命令，并透传 `X-AI-Session-Id` 供平台绑定排障机会话占用租约。
+    pub async fn submit_command_form_with_session(
+        &self,
+        auth: Option<&str>,
+        session_id: Option<&str>,
+        command_id: &str,
+        values: &Value,
+    ) -> Result<Value, (u16, String)> {
         let url = format!(
             "{}/api/v1/commands/{}/submit",
             self.base_url,
             command_id.trim()
         );
-        let resp = self
-            .apply_headers(
-                self.http
-                    .post(&url)
-                    .header(CONTENT_TYPE, "application/json")
-                    .json(&json!({ "values": values })),
-                auth,
-            )
+        let mut rb = self.apply_headers(
+            self.http
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&json!({ "values": values })),
+            auth,
+        );
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            rb = rb.header("X-AI-Session-Id", sid);
+        }
+        let resp = rb
             .send()
             .await
             .map_err(|e| (502, format!("连接 testx-ng 失败: {e}")))?;

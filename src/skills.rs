@@ -67,6 +67,10 @@ pub async fn ensure_builtin_skills(store: &Arc<dyn AiStore>) {
             BUILTIN_CASE_DEBUG_REF_BREAKPOINT.to_string(),
         );
         dbg_files.insert(
+            "references/blocking-screenshot-and-report.md".to_string(),
+            BUILTIN_CASE_DEBUG_REF_BLOCKING.to_string(),
+        );
+        dbg_files.insert(
             "references/debug-print-instrumentation.md".to_string(),
             BUILTIN_CASE_DEBUG_REF_PRINT.to_string(),
         );
@@ -78,7 +82,7 @@ pub async fn ensure_builtin_skills(store: &Arc<dyn AiStore>) {
             user_id: None,
             slug: "case-live-debugging".to_string(),
             name: "用例现场恢复与断点单步排障".to_string(),
-            description: "像资深测试工程师一样排查自动化用例失败：先通过驱动框架运行到报错语句的前一句停住（恢复真实运行现场），结合交互断点（pdb/breakpoint）、临时 debug 打印与截屏观察变量/界面/接口现场，再单步执行报错语句直击根因，排查完毕清理临时调试代码并释放排障机占用。".to_string(),
+            description: "像资深测试工程师一样排查自动化用例失败：主动探测驱动框架是否提供可导入 SDK/编程运行接口（如 Python 框架的 Run 类）以进程内打断点（pdb/breakpoint）恢复现场并单步排障；无法走导入接口时，通过在报错步骤前与报错后（teardown 前）插入阻塞暂停函数（input/文件门闩）配合前后截屏与测试报告交叉定位根因，结束后彻底清理调试残留并释放排障机占用。".to_string(),
             content: BUILTIN_CASE_DEBUG_SKILL_MD.to_string(),
             files: dbg_files,
             is_builtin: true,
@@ -337,10 +341,12 @@ const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
      - 若原机器已存在该项目目录，直接 `machine.terminal_open(machine_code, shell=..., cwd=effective_cwd_relative)` 进入；
      - 若新克隆的排障机上尚无 `<workspace_subdir>`，先打开终端在 workspace 根目录执行 `git clone <repository> <workspace_subdir>` 并 `git checkout <branch>`，再 `cd` 进入 `effective_cwd_relative`；严禁在 workspace 根目录或临时目录直接跑用例；
    - **先理解任务前置 setup 动作，先检查现场有没有、再动手**：在项目目录的持久化交互终端中，通读 `execution_pipeline.setup`（及 `template_pre_clone`）明确前置做了哪些环境准备（不限于虚拟环境，可能包括虚拟环境/工具链、依赖安装、配置生成、环境变量、本地服务、测试数据等）；**先逐项检查排障机现场是否已具备**：缺什么就按 `setup` 补齐执行，已存在则直接复用并在当前终端会话中激活/加载，确认驱动命令（如 `markrunner`）与所需环境已就绪；
-   - **严格使用任务驱动框架 + 像人一样恢复现场断点排障**：
-     - 排查具体用例失败时，务必先调用 `load_skill(slug="case-live-debugging")` 按「先运行到报错前一句停住（恢复现场）→ 检查变量/截屏/临时 debug 打印 → 再执行报错语句观察真实失效瞬间 → 清理临时调试代码」的工程师排障方法定位根因，切忌仅凭堆栈盲猜；
-     - 必须严格基于 `execution_pipeline.run.command_by_os[].run_command`（配合对应的 `run_shell`、`env`/`run_env` 与 `run.task_params`），并结合 `run.framework_params`（如 `-p`/`-k`/`-m` 等）或 `run.retry_config.target_param` 定向筛选单条 `case_key` 执行（单机复现可去除平台分布式专用参数如 `--testx-allure-shard`；不确定参数时可执行 `<driver> run --help` 核对）；
-     - **红线**：当 `execution_pipeline.driver_framework` 不是 `pytest`（例如 `markrunner`）时，**严禁改用 `pytest` / `python -m pytest` / `unittest` 替代驱动框架执行用例**！若驱动命令报错或找不到，请排查前置 `setup` 环境准备、依赖/PATH 与工作目录，绝不要降级到 `pytest`；
+   - **严格使用任务驱动框架（支持 CLI 与框架原生导入 SDK）+ 智能断点/阻塞截屏排障**：
+     - 排查具体用例失败时，务必先调用 `load_skill(slug="case-live-debugging")`：
+       1. 对于 Python 等脚本语言框架（如 `markrunner`），**先探测该驱动框架是否提供可导入运行的 SDK / 编程接口**（如查看安装包的 `cli.py` / `run.py` / `__init__.py`），通过临时脚本导入框架自身 SDK 进程内运行目标用例，即可直接在用例/封装方法报错行前打断点（`pdb` / `breakpoint()`）恢复现场并单步排查；
+       2. 即使框架无法走导入接口或仅支持 CLI 运行，也应通过在**报错步骤前插入阻塞暂停函数（如 `input()` / 文件门闩）→ 拍报错前截图 → 放行执行报错语句并在 `except`（`teardown` 清理现场前）再次阻塞 → 拍报错后截图 → 放行收尾生成报告**，结合「报错前截图 + 报错后截图 + 测试报告/日志」交叉定位根因；
+     - 必须严格基于任务绑定的驱动框架（`execution_pipeline.run.command_by_os[].run_command` 或**该驱动框架自身的原生 SDK 导入接口**，配合对应的 `run_shell`、`env`/`run_env` 与 `run.task_params`），并结合 `run.framework_params`（如 `-p`/`-k`/`-m` 等）或 `run.retry_config.target_param` 定向筛选单条 `case_key` 执行（单机复现可去除平台分布式专用参数如 `--testx-allure-shard`；不确定参数时可执行 `<driver> run --help` 或查看框架 SDK 源码核对）；
+     - **红线**：当 `execution_pipeline.driver_framework` 不是 `pytest`（例如 `markrunner`）时，**严禁绕过驱动框架私自改用裸 `pytest` / `python -m pytest` / `unittest` 替代执行用例**！（注：导入该驱动框架自身的 SDK 接口运行，属于严格使用驱动框架，完全合规且鼓励用于断点调试。）
    - **排查完成后仅释放本 AI 会话的占用（无需 AI 主动销毁克隆机）**：排查完毕请清理临时调试代码并调用 `machine.diagnostic_release(machine_code=...)` 释放当前 AI 会话对该机器的占用——**若是克隆机，平台不会立即销毁，而是从释放占用时刻起开始回收倒计时**（默认 60 分钟，期间可供下一个 AI 会话温热复用；到期若未被其他 AI 会话占用将由平台自动销毁）；若是常驻机，则自动退出维护模式恢复正常调度；
    - **交付可下载纯文本成果**：若生成了修复补丁（如 `git diff` 得到的 `.patch`）、失败用例汇总 `.csv`、排查报告 `.md` 或复现脚本，请调用 `create_downloadable_file(filename, content, description)` 在对话界面直接展示预览与一键下载卡片；
    - 若会话处于 `Bypass` 权限模式，排障机/终端/写命令都会直接作为工具执行并返回输出，无需审批卡片；处于 `Request Review` 模式时会弹出审批卡片等待用户确认；
@@ -393,115 +399,252 @@ const BUILTIN_REF_KNOWLEDGE: &str = r#"# 知识库检索、证据引用与治理
 - 创建/修改/删除知识空间与知识库、更新成员权限、重建索引、重解析/停止/移动/删除文档均可通过 `capability_search(domain="knowledge")` 发现对应的 `knowledge.*` 命令并经审批卡片安全执行。
 "#;
 
-const BUILTIN_CASE_DEBUG_SKILL_MD: &str = r#"# 用例现场恢复与断点单步排障指南（Human-Style Live Debugging）
+const BUILTIN_CASE_DEBUG_SKILL_MD: &str = r#"# 用例现场恢复与智能断点/阻塞截屏排障指南（Human-Style Live Debugging）
 
-本技能指导你像经验丰富的测试开发工程师一样排查自动化用例失败，**拒绝仅凭堆栈文本盲猜，也拒绝盲目反复全量重跑**。核心思想只有一句话：
+本技能指导你像资深测试开发工程师一样排查自动化用例失败，**拒绝仅凭堆栈盲猜、拒绝只会死板跑 CLI、也拒绝盲目全量重跑**。核心原则：
 
-> **先把代码运行到报错语句的前一句停住（完整恢复真实运行现场）→ 观察当前变量、界面/窗口、数据与上下文 → 再执行报错的那一句亲眼看到失败瞬间 → 必要时临时加 debug 打印验证假设 → 最后清理临时调试代码。**
+> **先读懂驱动框架能力（CLI + 是否提供可导入 SDK 接口）→ 选择最合适的停住方式，让代码运行到报错语句的前一句停住（完整恢复真实运行现场）→ 观察变量 + 拍「报错前截图」→ 放行执行报错语句，在 `teardown` 破坏现场前再次停住并拍「报错后截图」→ 结合测试报告、日志与前后截图实锤根因 → 最后彻底清理临时调试文件与代码。**
 
-按需加载参考手册获取完整实战命令与模板：
-- 交互终端断点停住 & 恢复现场实战：`load_skill(slug="case-live-debugging", file="references/breakpoint-and-state-restore.md")`
-- 临时 debug 打印插桩、绕过捕获与干净还原：`load_skill(slug="case-live-debugging", file="references/debug-print-instrumentation.md")`
+按需加载对应参考手册获取完整实战命令与代码模板：
+- **模式 A（首选）：探测驱动框架导入接口（SDK）+ 进程内断点单步**：`load_skill(slug="case-live-debugging", file="references/breakpoint-and-state-restore.md")`
+- **模式 B（通用强力兜底）：报错前后阻塞函数（`input()` / 文件门闩）+ 前后双截屏 + 报告联动**：`load_skill(slug="case-live-debugging", file="references/blocking-screenshot-and-report.md")`
+- **模式 C（高频循环/异步/多线程）：非阻塞 `[AI_DEBUG]` 轨迹插桩与还原清单**：`load_skill(slug="case-live-debugging", file="references/debug-print-instrumentation.md")`
 
 ---
 
-## 标准六步排障法
+## 智能排障决策树（先选最聪明的入口，不死磕单一手段）
 
-### 第 1 步：读懂任务运行方式与报错精确定位
-1. 调用 `execution.get(task_id)` 完整阅读 `execution_pipeline`（驱动框架 `driver_framework`、项目目录 `effective_cwd_relative`、前置 `setup`、运行命令 `run.command_by_os` 与 `run.framework_params`）。
+拿到报错文件与精确行号 `L` 后，按以下优先级选择停住恢复现场的方式：
+
+| 优先级 | 适用场景 | 推荐策略 | 为什么更聪明 |
+|---|---|---|---|
+| **模式 A：框架导入接口（SDK）+ 交互断点** | Python / Node 等脚本语言驱动框架（如 `markrunner` 等），先探测其是否提供可导入运行的类/函数 | 写轻量临时脚本 `_ai_debug_run.py` 导入框架自身 SDK 进程内运行目标用例，并在报错行 `L` 前打 `pdb.set_trace()` / `breakpoint()` | 100% 走驱动框架完整初始化（不违背框架红线），同时在同进程直连 PTY，可自由调整 `timeout`/关闭并发与重跑、交互查变量、单步 `n`/`s`、现场试探 `!expr` 并随时截屏 |
+| **模式 B：阻塞暂停函数（`input()` / 文件门闩）+ 前后双截屏 + 报告联动** | 框架无导入接口（编译型 CLI / 子进程包装器 / 跨语言工具），或 CLI 捕获 `pdb` 交互，或 UI/桌面故障重在观察界面变化 | 在报错行 `L` 前插入阻塞函数（优先 `input()`，stdin 被捕获时自动降级文件门闩），停住拍**报错前截图**；放行执行 `L` 并在 `except`（`teardown` 关窗前）再次阻塞拍**报错后截图**；最后放行生成报告，结合报告+前后截图联合定位 | 不依赖 SDK 也不依赖 `pdb`，任何语言/框架通用；杜绝 `sleep(5)` 竞态，保证在 `teardown` 关闭窗口前精确拍到报错瞬间画面，同时保留框架原生测试报告与日志 |
+| **模式 C：非阻塞 `[AI_DEBUG]` 日志插桩** | 高频循环、多线程/异步竞态、纯接口/数据流问题 | 在 `L` 前后向 `stderr` + `_ai_debug_trace.log` 输出状态与异常详情 | 零交互阻塞，适合追踪多次迭代或并发时序 |
+
+> **关键认知**：
+> - 对于非 `pytest` 驱动框架（如 `markrunner`），**通过导入该框架自身提供的 SDK（如 `from markrunner.run import Run`）运行用例，本质上仍然是在调用该驱动框架**（完整执行其前置钩子、插件、配置与报告流程），**绝不是绕过框架改用裸 `pytest`**；而裸 `pytest` / `python -m pytest` 依然严禁使用！
+> - 模式 A 与模式 B 可自由组合：例如用 SDK 进程内跑单用例（保留报告生成）+ 在 `L` 前后设阻塞点拍双截图，或在 `(Pdb)` 停住时同步调用 `machine.screenshot`。
+
+---
+
+## 标准六步排障闭环
+
+### 第 1 步：读懂任务运行方式、已有报告与报错精确定位
+1. 调用 `execution.get(task_id)` 完整阅读 `execution_pipeline`（驱动框架 `driver_framework`、项目目录 `effective_cwd_relative`、前置 `setup`、运行命令 `run.command_by_os`、`run.framework_params`、报告链接 `result_url`）。
 2. 调用 `execution.cases` / `execution.logs` 拿到报错用例的 `case_key`、完整堆栈、**报错文件路径与精确行号 `L`**。
-3. 获取排障机：`machine.diagnostic_acquire(task_id=...)`（占用本 AI 会话，若原机或温热克隆机可用则直接复用）。
-4. 在对应项目目录 `effective_cwd_relative` 打开持久化交互终端（`machine.terminal_open`），先理解 `execution_pipeline.setup` 做了哪些环境动作并检查现场是否具备（缺则按 setup 补齐，有则复用/激活），再用 `git status` 记录代码基线（确保排查结束后能精确还原）。
-5. 用 `machine.file_read` 精读报错文件 `L` 行上下 40~80 行以及相关封装函数/Fixture，明确：
-   - **报错语句 `L`** 到底在操作什么（点击控件、查找元素、接口断言、状态轮询、文件解析等）；
-   - **前一句 `L-1`** 执行完后，系统/界面/变量理论上应该处于什么状态。
+3. 调用 `machine.diagnostic_acquire(task_id=...)` 获取并占用排障机（优先复用原机或温热排障克隆机）。
+4. 在 `effective_cwd_relative` 打开持久化交互终端（`machine.terminal_open`），先理解 `execution_pipeline.setup` 并核查排障机现场（缺则补齐、有则复用/激活），再用 `git status` 记录代码基线。
+5. 用 `machine.file_read` 精读报错文件 `L` 行上下 40~80 行及被调用的封装/Fixture，明确 `L-1` 执行后的预期状态与 `L` 的精确动作。
 
-### 第 2 步：运行到报错的前一句停住（恢复现场）
-不要直接空看日志猜原因！让测试代码真实跑一遍前置步骤，**恰好停在 `L-1` 之后、`L` 执行之前**：
-- **首选方式（交互断点停住）**：
-  1. 用 `machine.file_edit` 在报错行 `L` 的**正上方**插入带 `[AI_DEBUG]` 标记的临时状态打印 + `breakpoint()`（或 `import pdb; pdb.set_trace()`）；
-  2. 在持久化交互终端（`machine.terminal_exec`）用**任务绑定驱动框架**（例如 `markrunner run ... -k <case>`，严禁对非 pytest 框架降级用 `pytest`；若框架支持关闭 stdout/stdin 捕获如 `-s` / `--capture=no` 可一并带上）单跑这条用例；
-  3. 命中断点后程序会停在 `(Pdb)` 提示符（此时 `machine.terminal_exec` 等待超时不会杀掉会话，进程完美保持在断点现场！）。
-- **降级方式（框架捕获 stdin 无法交互停住时）**：
-  - 改用 `references/debug-print-instrumentation.md` 中的**临时 debug 打印 + `sys.stderr`/专用日志文件 `_ai_debug_trace.log`（`flush=True`）+ `try/except` 包裹 `L` + UI 场景短暂停顿截屏**，同样把 `L` 执行前后的现场完整还原出来。
+### 第 2 步：主动探测框架 SDK 能力，选定模式 A 或模式 B
+- **若为 Python 等可导入语言框架**：先花 1 条命令检查该驱动框架的安装路径、CLI 入口与可导入 API（详见 `references/breakpoint-and-state-restore.md` 第一节），查看它是否暴露了 `Run` / `Runner` / `main` 等编程运行接口以及 `timeout`/`reruns`/`no_report`/`numprocesses` 等控制参数。
+  - 查到可用 SDK → 走 **模式 A**（写 `_ai_debug_run.py` 调框架 SDK + 在 `L` 前打断点）。
+  - 无可用 SDK / 子进程隔离导致无法同进程 `pdb` / 重在视觉对比 → 走 **模式 B**（用驱动框架 CLI + 报错前/后双阻塞函数 + 双截屏 + 报告联动）。
 
-### 第 3 步：全面检查「报错前瞬间」的现场
-程序停在 `L` 之前后，像人坐在测试机前一样检查所有关键证据：
-- **变量与内存状态**：通过 `machine.terminal_send(append_newline=true)` 向 `(Pdb)` 发送 `l`、`w`、`p <var>`、`pp <obj>`、`p type(<x>), repr(<x>)`，核对入参、配置、接口返回、选择器字符串、句柄是否符合预期；
-- **桌面/Web UI 界面现场**（UI/桌面客户端用例极关键）：立刻调用 `machine.screenshot` 拍一张**报错前瞬间**的真实屏幕截图，检查是否存在弹窗遮挡、页面未加载完、焦点丢失、按钮置灰、登录态失效或分辨率错位；
-- **外部状态**：按需检查对应服务日志、临时文件或数据库状态。
+### 第 3 步：运行到「报错步骤前」停住，完整采集报错前现场
+- 在持久化交互终端（`machine.terminal_exec`）启动单用例复现（注意给足 `timeout_seconds` 或去掉短 `--timeout`，超时返回 `completed=false` 时**不会杀掉进程**，会话仍停在断点/阻塞点！）。
+- 确认终端输出停在 `(Pdb)` 或 `[AI_DEBUG] PAUSED:before_L` 后：
+  - **界面现场**：立刻调用 `machine.screenshot(machine_code)` 拍下**报错前瞬间**截图（确认弹窗、焦点、控件状态、页面加载情况）；
+  - **内存与环境现场**：模式 A 在 `(Pdb)` 用 `machine.terminal_send` 执行 `l`/`w`/`p`/`pp`/`!expr` 深度检查变量与试探表达式；模式 B 结合阻塞前已打印的关键变量/上下文与本地日志核查状态。
 
-### 第 4 步：执行报错的那一句，亲眼观察失效瞬间
-现场核查清楚后，**正式执行报错语句 `L`**：
-- 在 `(Pdb)` 中通过 `machine.terminal_send` 发送 `n`（单步执行 `L`）或 `s`（步入 `L` 调用的内部封装方法），或在执行 `L` 之前直接在 `(Pdb)` 里交互试探子表达式（例如单独验证某个 locator、查询某个控件列表、试跑一次请求）；
-- 执行 `L` 触发异常或失败后，立刻观察实时异常堆栈、变量变化，UI 用例再补拍一张**报错后**的 `machine.screenshot` 对比前后差异；
-- 若单次断点仍不足以看清深层逻辑，可在内部关键分支继续临时添加 `[AI_DEBUG]` 打印并重新复现，直到根因 100% 实锤。
+### 第 4 步：放行执行报错语句 `L`，在 `teardown` 前抓拍「报错后瞬间」并联动报告
+- 模式 A：通过 `machine.terminal_send` 发送 `n`（单步执行 `L`）或 `s`（步入内部封装）；观察实时异常堆栈与变量变化，**在 `teardown` 关闭被测应用/浏览器之前**立刻补拍**报错后截图**。
+- 模式 B：通过 `machine.terminal_send(signal="enter")`（或创建文件门闩）放行执行 `L`；`L` 触发异常进入 `except` 块后会在 `[AI_DEBUG] PAUSED:after_L_error`（**`teardown` 执行前**）再次停住 → 立刻调用 `machine.screenshot(machine_code)` 拍下**报错后瞬间截图** → 再次发送 `signal="enter"` 放行 `raise`，让框架正常走完收尾并产出测试报告/元数据/日志！
+- **多源交叉比对**：将**报错前截图**、**报错后截图**、**本地复现生成的报告/Allure 元数据/日志**与**原任务失败日志/报告**四者对照，彻底锁定根因（避免只看单张事后截图被 `teardown` 或异步延迟误导）。
 
-### 第 5 步：验证假设与区分根因归属
-- 明确结论属于哪一类：**产品代码缺陷 / 自动化用例脚本缺陷（定位器、等待时序、断言过严）/ 测试数据或环境前置问题**；
-- 若属于用例脚本可修复问题，在清理调试代码后可做一次最小化验证（仍通过任务驱动框架单跑该用例），并通过 `create_downloadable_file` 交付干净的 `.patch` 修复补丁。
+### 第 5 步：验证假设与交付修复补丁
+- 明确归因（产品缺陷 / 自动化脚本缺陷 / 测试数据或环境问题）；
+- 若为脚本可修复问题，先清除所有 `[AI_DEBUG]` 调试代码与临时脚本，仅保留干净修复并用任务驱动框架单跑验证，必要时用 `create_downloadable_file` 交付 `.patch` 补丁文件。
 
-### 第 6 步：收尾还原与释放占用（缺一不可）
-1. 退出断点（在终端发 `q` 或 `machine.terminal_send(signal="ctrl_c")`），必要时关闭终端 `machine.terminal_close`；
-2. **彻底清除所有临时 `[AI_DEBUG]` 打印、断点与临时日志文件**（用 `git diff` / `git status` 确认无调试残留，除非用户明确要求保留修改）；
-3. 调用 `machine.diagnostic_release(machine_code=...)` **仅释放当前 AI 会话对该机器的占用**（克隆机无需主动销毁，释放占用后由平台按回收倒计时自动管理）。
+### 第 6 步：收尾还原与释放排障机占用（缺一不可）
+1. 退出断点/阻塞进程（`q` 或 `signal="enter"` 或 `signal="ctrl_c"`），按需调用 `machine.terminal_close`；
+2. **彻底清理所有临时调试产物**：恢复源码中的所有 `[AI_DEBUG]` 修改，删除临时文件 `_ai_debug_run.py`、`_ai_debug_trace.log`、`_ai_debug_go_*`，用 `git status` / `git diff` 核对工作区干净；
+3. 调用 `machine.diagnostic_release(machine_code=...)` 仅释放当前 AI 会话占用（克隆机无需主动销毁，释放后自动进入回收倒计时）。
 "#;
 
-const BUILTIN_CASE_DEBUG_REF_BREAKPOINT: &str = r#"# 断点停住与现场恢复实战手册（持久化交互终端 PTY）
+const BUILTIN_CASE_DEBUG_REF_BREAKPOINT: &str = r#"# 模式 A：探测框架导入接口（SDK）与进程内断点单步实战手册
 
-## 一、为什么必须停在报错前一句？
-自动化测试（尤其是桌面 GUI / Web UI / 复杂业务流）失败时，报错日志往往只记录了结果（如 `TimeoutError`、`ElementNotFound`、`AssertionError: False is not True`），**真正的原因发生在报错语句 `L` 执行前的那一瞬间**（例如上一步弹窗未关、异步接口还没回来、变量已经是 `None` 或脏数据、窗口焦点切走）。
+## 一、先探测驱动框架是否提供可导入运行接口（SDK），不要只盯着 CLI！
+很多自动化测试框架（尤其是 Python / Node / Java 等语言实现的框架，例如 `markrunner`）除了命令行 CLI 之外，底层本身就是一个可导入的包/库。直接用 CLI 跑时，往往会遇到子进程包装、默认短 `--timeout`、默认失败重跑 `--reruns`、并发 worker（`-n`）或 `stdin` 捕获等问题，导致无法顺畅打断点。
 
-借助 PZAgent 的持久化交互终端（`machine.terminal_open` + `machine.terminal_exec` + `machine.terminal_send` + `machine.terminal_read`），你可以像真人在测试机上开 IDE/终端调试一样把进程停在 `L` 之前。
+**聪明做法：先用 1~2 条只读/探测命令把驱动框架的导入入口看明白！**
 
-## 二、标准插断点与单步流程
+### 1. Python 框架 SDK 通用探测方法（在已激活项目环境的终端执行）
+```bash
+# 第一步：从 console_scripts 找到驱动 CLI 指向的真实 Python 模块与函数（把 <driver> 换成实际框架名，如 markrunner）
+python -c "import importlib.metadata as m; print([(e.name, e.value) for e in m.entry_points(group='console_scripts') if '<driver>' in e.name.lower()])"
 
-### 1. 在报错行 `L` 正上方插入断点（带统一标记便于清理）
-使用 `machine.file_edit` 在 `L` 之前插入（注意保持与原代码一致的缩进）：
+# 第二步：定位该框架源码目录，查看其 cli / run / api / __init__ 文件
+python -c "import <pkg>, pathlib; p = pathlib.Path(<pkg>.__file__).parent; print(p); print([x.name for x in sorted(p.glob('*.py'))])"
+```
+接着用 `machine.file_read` 读一下对应的入口文件（如 `cli.py`、`run.py`、`__init__.py`），立刻就能确认：
+1. CLI 底层调用了哪个**可导入的类或函数**（例如 `markrunner` 的 `cli.py` 底层直接调用 `from markrunner.run import Run; Run(**kwargs).run()`，且 `Run.run()` 内部在当前进程内执行 `pytest.main(...)` 并已自带 `-s`）；
+2. 该 SDK 支持哪些**调试友好参数**，重点检查：
+   - 如何定向只跑单个用例（如 `path=...` / `keywords=...`）；
+   - 如何**调大超时**（如 `timeout=3600`），防止停在断点时被用例超时强杀；
+   - 如何**关闭失败重跑**（注意检查源码是否有 `self.reruns or setting.RERUNS` 这类“数字 `0` 被当成 falsy 回退默认值”的坑，必要时传 `"0"` 或查看源码传参方式）；
+   - 如何**关闭多进程并发**（如 `numprocesses=None`，保证单进程同终端）；
+   - 如何按需控制是否生成报告（纯单步调代码时可设 `no_report=True` 提速；需要配合报告查证时设 `no_report=False`）。
 
+### 2. 非 Python 框架同理探测
+- **Node/JS/TS**：查看 `node_modules/<pkg>/package.json` 的 `bin` 与 `main`/`exports`，看是否能写临时 `_ai_debug_run.mjs` 导入 runner API 并配合 `node inspect` 或断点/阻塞钩子运行；
+- **若探测后确认该框架是纯外部二进制、强制拉起无交互子进程或无导入接口**：不要硬凑，直接切换至 **模式 B（`references/blocking-screenshot-and-report.md`）**，用阻塞暂停函数 + 前后双截屏 + 报告联动同样能精准定位！
+
+---
+
+## 二、通过框架 SDK 写临时启动脚本 + 用例内打断点（跨平台避坑）
+
+**为什么优先写临时 `_ai_debug_run.py` 而不是写很长的 `python -c "..."`？**
+Windows `cmd` / PowerShell 对多行 `python -c` 引号、中文、括号与 `::` NodeID 极易拆行或转义出错；用 `machine.file_write` 写一个极简临时脚本 `_ai_debug_run.py`（排查结束删除）既干净又 100% 稳定。
+
+### 1. 示例：通过 Python 框架 SDK 启动单用例（以 `markrunner` 为例，其他框架按实际探测到的 SDK 替换）
 ```python
-# [AI_DEBUG] 临时停在报错前一句以恢复现场
+# _ai_debug_run.py  [AI_DEBUG] 临时断点调试入口（排查完删除）
+from markrunner.run import Run
+
+rc = Run(
+    path="tests/xxx/test_demo.py::TestDemo::test_target_case",
+    timeout=3600,          # 调大超时避免停在断点被强杀
+    no_report=True,        # 若需同步产出本地报告可改为 False
+    # reruns / ignore_job_start 等参数请按实读 SDK 源码与任务 params 按需传入
+).run()
+print(f"[AI_DEBUG] SDK_EXIT_CODE={rc}", flush=True)
+```
+> 务必核对 `execution_pipeline.run.task_params` 中影响业务行为的任务参数（如环境、账号、测试单、前置脚本开关等），在 SDK 入参中如实传递，确保与原任务执行条件一致！
+
+### 2. 在报错行 `L` 正上方插入断点（带 `[AI_DEBUG]` 标记便于清理）
+使用 `machine.file_edit` 在用例或封装方法的报错行 `L` 正上方插入（严格保持原有缩进）：
+```python
+# [AI_DEBUG] 临时停在报错前一句恢复现场
 import sys, pdb
-print(f"[AI_DEBUG] before line L: var1={var1!r}, var2={var2!r}", file=sys.stderr, flush=True)
+print(f"[AI_DEBUG] BEFORE_L: var1={var1!r}, var2={var2!r}", file=sys.stderr, flush=True)
 pdb.set_trace()
 ```
-
 > 提示：
-> - 用 `pdb.set_trace()` 或 `breakpoint()` 均可；若项目设置了 `PYTHONBREAKPOINT=0`，显式写 `import pdb; pdb.set_trace()` 最稳妥。
-> - 若框架对单用例有较短的 `--timeout`，单步排障复现时可临时调大或去掉 `--timeout`，避免断点停住时被用例超时强杀。
-> - 若框架默认捕获 `stdin/stdout`（例如 `OSError: pytest: reading from stdin while output is captured`），检查 `execution_pipeline.run.framework_params` 或 `<driver> run --help` 是否支持 `-s` / `--capture=no` 透传给底层 runner；若仍无法从标准输入读取，无缝切换至「临时 debug 打印插桩」手册（`references/debug-print-instrumentation.md`）。
+> - 显式写 `import pdb; pdb.set_trace()` 比 `breakpoint()` 更稳妥（不受环境变量 `PYTHONBREAKPOINT=0` 影响）；
+> - 如果不想改业务库源码，也可以在用例调用封装方法前停住后，在 `(Pdb)` 中用 `b <文件>:<行号>` 动态下断点再按 `c` 跳过去，或用 `python -m pdb _ai_debug_run.py` 启动。
 
-### 2. 在持久化交互终端用驱动框架启动单用例复现
-- 调用 `machine.terminal_exec(machine_code, session_id, command="<任务驱动框架单用例命令>", timeout_seconds=45)`；
-- 当代码跑到 `pdb.set_trace()` 时，进程会暂停并输出 `(Pdb)` 提示符；
-- `machine.terminal_exec` 到达 `timeout_seconds` 返回 `completed=false` 时**不会杀掉进程或终端会话**，输出末尾可以看到 `(Pdb)` 停住的位置！
+---
 
-### 3. 在现场交互检查（`machine.terminal_send` + `machine.screenshot`）
-此时代码已精准停在 `L-1` 之后、`L` 之前：
-1. **查看上下文与变量**：
-   - `machine.terminal_send(machine_code, session_id, input="l", append_newline=true, wait_ms=1000)`（查看当前行上下源码）
-   - `machine.terminal_send(machine_code, session_id, input="p repr(target_obj)", append_newline=true, wait_ms=1000)`（打印关键变量）
-   - `machine.terminal_send(machine_code, session_id, input="p dir(page)", append_newline=true, wait_ms=1000)`（检查对象方法/属性）
-   - `machine.terminal_send(machine_code, session_id, input="w", append_newline=true, wait_ms=1000)`（查看完整调用栈）
-2. **UI/桌面用例立刻拍下报错前现场截图**：
-   - 调用免审批只读工具 `machine.screenshot(machine_code)`，对照视觉画面判断界面是否处于预期状态。
+## 三、在持久化交互终端（PTY）中单步排障与截屏
 
-### 4. 单步执行报错语句 `L`
-- 想直接看 `L` 执行后的结果：`machine.terminal_send(..., input="n", append_newline=true, wait_ms=5000)`；
-- 想钻进 `L` 调用的业务封装/控件库内部逐行看：`machine.terminal_send(..., input="s", append_newline=true, wait_ms=3000)`；
-- 若 `L` 耗时较长，可继续用免审批的 `machine.terminal_read(cursor=next_cursor)` 增量看输出；
-- 想在不重跑前置步骤的前提下现场试探修复写法（例如换一个控件定位器或参数），可直接在 `(Pdb)` 中执行 `!expr` 验证！
-- 报错瞬间后，UI 用例再调一次 `machine.screenshot(machine_code)` 对比执行 `L` 前后的画面变化。
+### 1. 启动复现并停在 `(Pdb)`
+- 在已激活环境的持久化终端调用：
+  `machine.terminal_exec(machine_code, session_id, command="python _ai_debug_run.py", timeout_seconds=45)`
+- 代码执行到 `pdb.set_trace()` 后会停在 `(Pdb)` 提示符；`machine.terminal_exec` 到达 `timeout_seconds` 返回 `completed=false` 时**不会杀掉进程或终端会话**，进程完整冻结在报错前一句！
 
-### 5. 干净退出断点
-- 发送 `machine.terminal_send(..., input="q", append_newline=true, wait_ms=1500)`；
-- 若仍未退出，发送 `machine.terminal_send(..., signal="ctrl_c", wait_ms=1500)` 中断；
-- 随后立即移除 `[AI_DEBUG]` 代码并用 `git diff` 核对已恢复干净。
+### 2. 报错前现场检查（变量 + 截屏双管齐下）
+1. **立刻拍「报错前截图」**（UI / 桌面客户端用例必做）：调用免审批 `machine.screenshot(machine_code)`；
+2. **交互式深挖变量与现场**：通过 `machine.terminal_send(machine_code, session_id, ..., append_newline=true)` 发送：
+   - `l`：查看当前停住的源码行及上下文；
+   - `w`：查看完整调用栈；
+   - `p repr(obj)` / `pp vars(obj)`：检查关键变量、请求体、控件对象、超时配置；
+   - `!expr`：直接在不重跑前置步骤的前提下现场试探修复写法（如测试另一个定位器、检查候选控件列表、验证接口返回值）。
+
+### 3. 单步执行报错语句 `L` 并抓拍「报错后现场」
+- 发送 `n`（执行 `L` 这一行）或 `s`（步入 `L` 调用的内部封装方法），`wait_ms` 可给 `5000~15000`；若 `L` 耗时较长，用免审批 `machine.terminal_read(cursor=next_cursor)` 增量拉取输出；
+- 当 `L` 抛出异常或返回错误状态时，**趁进程还在 `(Pdb)` / `teardown` 尚未关闭窗口**，立刻再调一次 `machine.screenshot(machine_code)` 拍下**报错后瞬间截图**，对照报错前后画面与变量变化直击根因！
+
+### 4. 干净退出与还原
+- 发送 `q`（`append_newline=true`）退出 `(Pdb)`；若需强制中止，发 `signal="ctrl_c"`；
+- 删除 `_ai_debug_run.py` 与源码中所有 `[AI_DEBUG]` 代码块，用 `git status` / `git diff` 核对完全干净。
 "#;
 
-const BUILTIN_CASE_DEBUG_REF_PRINT: &str = r#"# 临时 Debug 打印插桩与现场还原手册
+const BUILTIN_CASE_DEBUG_REF_BLOCKING: &str = r#"# 模式 B：阻塞暂停函数（`input()` / 文件门闩）+ 前后双截屏 + 报告联动手册
 
-当某些测试框架在子进程或非交互模式下强行接管 `stdin/stdout` 导致 `pdb` 无法交互，或需要追踪高频循环/多线程/异步回调中的状态变化时，采用**临时 debug 打印插桩**精准还原「报错前一句 + 报错句执行过程」。
+当驱动框架**无法通过导入接口（SDK）进程内调试**（例如纯二进制 CLI、子进程隔离、非 Python 框架），或 `pdb` 交互受限、以及 UI/桌面用例最需要**亲眼看清「报错前画面」与「报错后（teardown 关窗前）画面」并结合测试报告分析**时，使用本模式——**简单、通用、零竞态、极其有效**！
+
+## 核心思路：两道阻塞门闩 + 两张现场截图 + 一份完整报告
+
+1. **门闩 1（报错步骤 `L` 正上方）**：打印关键上下文 → 阻塞停住（`PAUSED:before_L`）→ AI 调用 `machine.screenshot` 拍**报错前截图** → AI 发回车/解锁放行；
+2. **门闩 2（包裹 `L` 的 `except` 中、`raise` 之前、也是 `teardown` 之前！）**：`L` 一旦报错立即捕获，打印异常类型与现场状态 → 阻塞停住（`PAUSED:after_L_error`）→ **此时被测软件/弹窗/报错提示仍在屏幕上，尚未被 `teardown` 关闭！** → AI 调用 `machine.screenshot` 拍**报错后截图** → AI 发回车/解锁放行并 `raise` 原异常；
+3. **报告与截图交叉比对**：放行后用例正常走完收尾并生成测试报告/日志/Allure 元数据，AI 结合**报错前截图 + 报错后截图 + 复现报告/原任务报告 + 日志**得出无可辩驳的根因结论。
+
+---
+
+## 一、推荐阻塞暂停模板（自动兼容 `input()` 与无 stdin 环境）
+
+### 1. Python 通用模板（优先 `input()`，若框架捕获/关闭 stdin 自动降级为文件门闩）
+在报错行 `L` 所在文件临时插入（严格保持原有缩进，并统一加 `# [AI_DEBUG]` 标记）：
+
+```python
+# [AI_DEBUG] 阻塞暂停门闩：优先 input()，若 stdin 被捕获/关闭则自动降级文件门闩轮询（上限 180s 防永久挂死）
+def _ai_pause(tag, max_wait=180):
+    import os, sys, time
+    flag = f"_ai_debug_go_{tag}"
+    if os.path.exists(flag):
+        os.remove(flag)
+    msg = f"[AI_DEBUG] PAUSED:{tag} (send Enter or create {flag} to continue)"
+    print(msg, file=sys.stderr, flush=True)
+    with open("_ai_debug_trace.log", "a", encoding="utf-8") as _f:
+        _f.write(msg + "\n")
+    try:
+        if sys.stdin and not sys.stdin.closed:
+            input()
+            return
+    except (EOFError, OSError):
+        pass
+    deadline = time.time() + max_wait
+    while time.time() < deadline and not os.path.exists(flag):
+        time.sleep(0.3)
+
+# [AI_DEBUG] 门闩 1：报错步骤前暂停，配合截图观察报错前真实界面与状态
+_ai_pause("before_L")
+try:
+    <原来的报错语句 L>
+except Exception as _ai_exc:
+    import traceback
+    with open("_ai_debug_trace.log", "a", encoding="utf-8") as _f:
+        _f.write(f"[AI_DEBUG] ERROR_AT_L: {type(_ai_exc).__name__}: {_ai_exc!r}\n")
+        _f.write(traceback.format_exc() + "\n")
+    # [AI_DEBUG] 门闩 2：报错瞬间、teardown 销毁窗口前暂停，拍下报错后现场截图！
+    _ai_pause("after_L_error")
+    raise
+```
+
+> 关键细节：
+> - 若任务驱动框架配置了较短的用例超时（如 `--timeout=60`），单用例复现排查时请按框架参数调大超时（如 `--timeout=600`），避免暂停截屏期间触发用例超时；
+> - 若报错并非抛异常而是**后续断言失败**，也可以把门闩 2 放在断言语句之前或 `L` 正下方（`_ai_pause("after_L")`），同样抓拍操作执行后的界面变化！
+> - **Node/JS/TS 等其他语言**：同理在 `L` 前与 `catch (e)` 内部打印 `[AI_DEBUG] PAUSED:...` 后，通过 `fs.readFileSync(0)` / `readline` 阻塞，或在 stdin 不可用时轮询 `fs.existsSync("_ai_debug_go_before_L")`（带 180s 上限），再 `throw e`。
+
+---
+
+## 二、标准终端操作与双截屏步骤
+
+1. **在持久化交互终端启动驱动框架单用例复现**：
+   - `machine.terminal_exec(machine_code, session_id, command="<任务驱动框架单用例命令>", timeout_seconds=45)`
+   - 等待输出出现 `[AI_DEBUG] PAUSED:before_L`（若 `completed=false` 仍在运行，可用免审批 `machine.terminal_read(cursor=next_cursor)` 或 `machine.file_read("_ai_debug_trace.log")` 确认已停在 `before_L`）。
+2. **拍「报错前截图」**：
+   - 调用 `machine.screenshot(machine_code)`，仔细检查界面当前窗口、弹窗、目标控件是否存在/可点/被遮挡。
+3. **放行门闩 1，让报错语句 `L` 真正执行**：
+   - **走 `input()` 时**：调用 `machine.terminal_send(machine_code, session_id, signal="enter", wait_ms=10000)`；
+   - **若自动降级了文件门闩**（发回车后无反应或日志提示 stdin 不可用）：用 `machine.file_write(path="<项目目录>/_ai_debug_go_before_L", content="go")` 解锁，再用 `machine.terminal_read` 等待输出！
+4. **停在门闩 2，拍「报错后截图」**：
+   - 观察终端输出或 `_ai_debug_trace.log` 出现 `[AI_DEBUG] PAUSED:after_L_error`（此时 `L` 已报错，但 `teardown` 还没来得及关窗/清环境！）；
+   - 立刻调用 `machine.screenshot(machine_code)` 拍下**报错后瞬间截图**。
+5. **放行门闩 2，等待收尾与测试报告产出**：
+   - 再次发送 `machine.terminal_send(machine_code, session_id, signal="enter", wait_ms=10000)`（或创建 `_ai_debug_go_after_L_error`），让 `raise` 抛出并执行完 `teardown` 与报告生成。
+6. **配合报告 + 双截图综合排障**：
+   - 读取 `_ai_debug_trace.log` 中的完整异常与时间戳；
+   - 检查本次复现生成的本地报告/元数据（用 `machine.file_glob` 查找如 `report/**/*.json`、`report/**/*.md`、`allure-results/*.json` 等，并用 `machine.file_read` 核对步骤耗时、附加日志与框架自带错误信息）；
+   - 将**报错前截图**、**报错后截图**、**复现报告/日志**与**原任务失败报告/日志**四方印证，明确是：
+     - 前置步骤未到位（报错前截图已异常），还是
+     - 执行 `L` 本身触发产品缺陷/弹窗/时序竞态（报错前正常、报错后异常），还是
+     - 定位器/断言与当前版本界面不符。
+
+---
+
+## 三、收尾清理（必须执行）
+排查完成后务必：
+1. 删除源码中插入的 `_ai_pause` 与 `# [AI_DEBUG]` 代码块（或 `git checkout -- <file>` 还原）；
+2. 删除临时文件 `_ai_debug_trace.log` 及所有 `_ai_debug_go_*` 门闩文件；
+3. 用 `git status` 确认无调试残留。
+"#;
+
+const BUILTIN_CASE_DEBUG_REF_PRINT: &str = r#"# 模式 C：临时 Debug 打印插桩与现场还原手册
+
+当问题属于**高频循环、多线程/异步回调、纯接口/数据流**，不适合每次迭代都人工暂停时，采用**非阻塞临时 debug 打印插桩**精准还原「报错前一句 + 报错句执行过程」。
 
 ## 一、如何确保 Debug 打印一定能看到（不被框架吞掉）
 很多测试框架会捕获 `stdout` 甚至只在用例失败时截断输出，因此临时打印遵循两条铁律：
@@ -523,7 +666,7 @@ def _ai_dbg(msg):
 
 ### 1. 打印报错前的完整现场（在 `L` 之前）
 - **接口/后端用例**：打印请求 URL、Method、关键 Headers（注意脱敏 Token）、请求体、响应状态码、响应原文前 2000 字符、解析后的关键字段类型与值；
-- **Web / 桌面 GUI 用例**：打印当前窗口标题/URL、目标定位器、匹配的候选元素列表与数量、元素可见/可用/坐标属性；如需要抓拍报错前界面，可在 `L` 前记录日志后短暂 `time.sleep(5)` 同时并发调用 `machine.screenshot`；
+- **Web / 桌面 GUI 用例**：打印当前窗口标题/URL、目标定位器、匹配的候选元素列表与数量、元素可见/可用/坐标属性（若需要拍前后界面截图，优先使用 `references/blocking-screenshot-and-report.md` 中的**阻塞门闩暂停截屏**，不要用脆弱的 `time.sleep` 硬等）；
 - **数据/文件/状态机用例**：打印当前工作目录 `os.getcwd()`、关键文件是否存在及内容摘要、环境变量及前置步骤返回值。
 
 ### 2. 包裹报错语句 `L` 捕获精确失败信息（不吞异常）
@@ -543,10 +686,10 @@ _ai_dbg("AFTER L: succeeded")
 - **JS/TS**：使用 `console.error("[AI_DEBUG]", ...)` 或 `fs.appendFileSync("_ai_debug_trace.log", ...)`，在报错行前打印上下文并 `try { L } catch (e) { ...; throw e; }`；
 - **Go / Java / Shell**：同理写 stderr 或 `_ai_debug_trace.log`，统一打 `[AI_DEBUG]` 标签。
 
-## 三、排查完毕必须彻底还原现场
+## 三、排查完毕必须彻底还原现场（所有模式通用清单）
 1. 用 `git status` 与 `git diff` 检查所有改动文件；
-2. 确认删除所有 `# [AI_DEBUG]` 代码块（或用 `git checkout -- <file>` 一键还原测试文件），并删除临时文件 `_ai_debug_trace.log`；
-3. 若发现了明确的代码/脚本修复方案，先还原临时 debug 打印，仅保留干净的最小修复验证通过后，用 `git diff` 导出并通过 `create_downloadable_file("fix_xxx.patch", diff, ...)` 交付给用户，再按需决定是否还原工作区。
+2. 确认删除源码中所有 `# [AI_DEBUG]` 代码块（或用 `git checkout -- <file>` 一键还原测试文件），并删除临时文件 `_ai_debug_run.py`、`_ai_debug_trace.log`、`_ai_debug_go_*`；
+3. 若发现了明确的代码/脚本修复方案，先还原临时 debug 代码，仅保留干净的最小修复验证通过后，用 `git diff` 导出并通过 `create_downloadable_file("fix_xxx.patch", diff, ...)` 交付给用户，再按需决定是否还原工作区。
 "#;
 
 #[cfg(test)]
@@ -571,9 +714,19 @@ mod tests {
         assert!(dbg.is_builtin);
         assert!(dbg.is_enabled);
         assert!(dbg.content.contains("报错语句的前一句停住"));
+        assert!(dbg.content.contains("SDK"));
+        assert!(dbg.content.contains("input()"));
         assert!(dbg.content.contains("[AI_DEBUG]"));
         assert!(dbg.files.contains_key("references/breakpoint-and-state-restore.md"));
+        assert!(dbg.files.contains_key("references/blocking-screenshot-and-report.md"));
         assert!(dbg.files.contains_key("references/debug-print-instrumentation.md"));
+
+        let bp_ref = &dbg.files["references/breakpoint-and-state-restore.md"];
+        assert!(bp_ref.contains("markrunner.run"));
+        assert!(bp_ref.contains("_ai_debug_run.py"));
+        let blk_ref = &dbg.files["references/blocking-screenshot-and-report.md"];
+        assert!(blk_ref.contains("_ai_pause"));
+        assert!(blk_ref.contains("after_L_error"));
 
         let idx = render_skills_index(&skills);
         assert!(idx.contains("case-live-debugging"));

@@ -4240,7 +4240,7 @@ dependencies = [
 
 [[package]]
 name = "testx-ai"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "aes-gcm",
  "anydoc",

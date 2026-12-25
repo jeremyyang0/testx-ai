@@ -327,7 +327,7 @@ const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
 
 1. 排查失败任务时按以下顺序取证（**务必先理解任务的完整运行方式**）：
    - `execution.get(task_id)` 查看总体状态、失败数、报告链接，以及该任务关联的：
-     - **`execution_pipeline`（最核心，默认始终完整返回）**：包含驱动框架 `driver_framework`、项目仓库与分支 `repository`/`branch`、项目相对工作目录 `effective_cwd_relative`、合并后的任务前脚本 `setup`（`shell`/`command`/`env`，含所有前置环境准备动作）及 `template_pre_clone`、驱动命令 `run.command_by_os`、框架 CLI 筛选参数列表 `run.framework_params`、`run.task_params`、`run.retry_config`、`stages` 执行顺序与 `strict_rules` 红线；
+     - **`execution_pipeline`（最核心，默认始终完整返回）**：包含驱动框架 `driver_framework`、项目仓库、分支与**锁定提交 `repository`/`branch`/`git_commit`**、项目相对工作目录 `effective_cwd_relative`、合并后的任务前脚本 `setup`（`shell`/`command`/`env`，含所有前置环境准备动作）及 `template_pre_clone`、驱动命令 `run.command_by_os`、框架 CLI 筛选参数列表 `run.framework_params`、`run.task_params`、`run.retry_config`、`stages` 执行顺序与 `strict_rules` 红线；
      - `project`（项目仓库、绑定机器、`workspace_subdir`）、`allocations`（实际执行机器与在线状态）、`machine_templates`（对应超融合机器模板与克隆机）、`framework_execution`（详细框架配方）；如需查其他框架可调 `framework.get(name, project_id)`。
    - 若失败用例数量较多，先用 `analytics_query(dataset="task_cases", filters=[{"member":"task_id","operator":"equals","values":[task_id]},{"member":"status","operator":"in","values":["failed","error"]}], dimensions=["error_type","machine_code"], measures=["count"])` 聚合定位高频报错类别与问题机器，再按需用 `execution.cases(task_id, status="failed", machine_code=..., case_key=...)` 分页抽样查看具体报错；
    - `execution.logs(task_id, machine_code=..., keyword=...)` 优先带 `keyword` / `is_regex` 精准检索报错行与上下文，或无 `keyword` 时查看尾部日志；
@@ -338,9 +338,10 @@ const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
      - ① 优先复用原任务在线机器，或复用已释放占用、正处于回收倒计时中的同模板温热排障克隆机（复用后自动绑定本 AI 会话占用并取消其回收倒计时）；
      - ② **若原任务测试机或已有排障机只是关闭/休眠（`hci_power_state="stopped"`、`exists_in_pool=true` / `can_power_on=true`）但尚未销毁，必须开启该测试机进入维护模式后排查，而不是克隆新机**（`machine.diagnostic_acquire` 会自动预登记本 AI 会话占用并开机唤醒，返回 `booted_existing` 或 `booting_in_progress`；若返回 `booting_in_progress`，调用 `machine.diagnostic_status(machine_code=...)` 轮询等待 `ready_for_diagnostics=true` 即可，切勿绕过另行克隆）；
      - ③ 仅当原机器确实已销毁、离线不可唤醒、忙碌或正被另一 AI 会话占用时，才按任务/任务模板对应的超融合模板机克隆 1 台排障机（**不受模板最大克隆数上限影响，仍严格受超融合资源墙影响**，上线自动进维护模式并归属本 AI 会话占用；占用期间不触发销毁倒计时；若还在克隆中可用 `machine.diagnostic_status(operation_id=...)` 轮询）；
-   - **进入任务对应项目目录**：先核对 `execution_pipeline.effective_cwd_relative`（对应测试机 PZAgent workspace 下的 `<workspace_subdir>/<framework_workdir>`）：
+   - **进入任务对应项目目录并强制对齐任务 `git_commit`**：先核对 `execution_pipeline.effective_cwd_relative`（对应测试机 PZAgent workspace 下的 `<workspace_subdir>/<framework_workdir>`）及 `execution_pipeline.git_commit`：
      - 若原机器已存在该项目目录，直接 `machine.terminal_open(machine_code, shell=..., cwd=effective_cwd_relative)` 进入；
-     - 若新克隆的排障机上尚无 `<workspace_subdir>`，先打开终端在 workspace 根目录执行 `git clone <repository> <workspace_subdir>` 并 `git checkout <branch>`，再 `cd` 进入 `effective_cwd_relative`；严禁在 workspace 根目录或临时目录直接跑用例；
+     - 若新克隆的排障机上尚无 `<workspace_subdir>`，先打开终端在 workspace 根目录执行 `git clone <repository> <workspace_subdir>` 再 `cd` 进入 `effective_cwd_relative`；
+     - **代码版本一致性红线**：无论复用原机、温热克隆机还是新克隆排障机，只要任务记录了 `execution_pipeline.git_commit`，**开始读源码或复现前必须先执行 `git rev-parse HEAD` 核对**——若不一致，立刻执行 `git fetch --all --prune && git checkout --force <git_commit>` 使测试机仓库精确停留在任务运行时的 Commit（老任务无 `git_commit` 时则切换到 `branch`）；严禁在 workspace 根目录或与任务 Commit 不一致的代码上排查；
    - **先理解任务前置 setup 动作，先检查现场有没有、再动手**：在项目目录的持久化交互终端中，通读 `execution_pipeline.setup`（及 `template_pre_clone`）明确前置做了哪些环境准备（不限于虚拟环境，可能包括虚拟环境/工具链、依赖安装、配置生成、环境变量、本地服务、测试数据等）；**先逐项检查排障机现场是否已具备**：缺什么就按 `setup` 补齐执行，已存在则直接复用并在当前终端会话中激活/加载，确认驱动命令（如 `markrunner`）与所需环境已就绪；
    - **严格使用任务驱动框架（支持 CLI 与框架原生导入 SDK）+ 智能断点/阻塞截屏排障**：
      - 排查具体用例失败时，务必先调用 `load_skill(slug="case-live-debugging")`：
@@ -432,10 +433,10 @@ const BUILTIN_CASE_DEBUG_SKILL_MD: &str = r#"# 用例现场恢复与智能断点
 ## 标准六步排障闭环
 
 ### 第 1 步：读懂任务运行方式、已有报告与报错精确定位
-1. 调用 `execution.get(task_id)` 完整阅读 `execution_pipeline`（驱动框架 `driver_framework`、项目目录 `effective_cwd_relative`、前置 `setup`、运行命令 `run.command_by_os`、`run.framework_params`、报告链接 `result_url`）。
+1. 调用 `execution.get(task_id)` 完整阅读 `execution_pipeline`（驱动框架 `driver_framework`、仓库与锁定 `git_commit`/`branch`、项目目录 `effective_cwd_relative`、前置 `setup`、运行命令 `run.command_by_os`、`run.framework_params`、报告链接 `result_url`）。
 2. 调用 `execution.cases` / `execution.logs` 拿到报错用例的 `case_key`、完整堆栈、**报错文件路径与精确行号 `L`**。
 3. 调用 `machine.diagnostic_acquire(task_id=...)` 获取并占用排障机（优先复用在线原机或温热克隆机；**若原机/已有克隆机仅关机休眠但尚未销毁，会自动开机唤醒并进入维护模式排查，严禁直接克隆新机**；若返回 `booting_in_progress` 则轮询 `machine.diagnostic_status(machine_code=...)` 等待就绪）。
-4. 在 `effective_cwd_relative` 打开持久化交互终端（`machine.terminal_open`），先理解 `execution_pipeline.setup` 并核查排障机现场（缺则补齐、有则复用/激活），再用 `git status` 记录代码基线。
+4. 在 `effective_cwd_relative` 打开持久化交互终端（`machine.terminal_open`）：**先核对 `git rev-parse HEAD` 是否与任务的 `execution_pipeline.git_commit` 一致（不一致时务必先 `git fetch --all --prune && git checkout --force <git_commit>` 对齐代码版本，避免行号与代码行为错位）**，再理解 `execution_pipeline.setup` 并核查排障机现场（缺则补齐、有则复用/激活），并用 `git status` 记录代码基线。
 5. 用 `machine.file_read` 精读报错文件 `L` 行上下 40~80 行及被调用的封装/Fixture，明确 `L-1` 执行后的预期状态与 `L` 的精确动作。
 
 ### 第 2 步：主动探测框架 SDK 能力，选定模式 A 或模式 B

@@ -308,7 +308,7 @@ const BUILTIN_SKILL_MD: &str = r#"# TestX NG 业务流程与排障导航
 const BUILTIN_REF_MACHINE_DIAG: &str = r#"# 测试机远程排障手册（PZAgent 直连能力）
 
 ## 推荐排障顺序（只读优先 → 最小写入）
-1. 先调用 `machine.get` 确认目标测试机 `agent_status == 'online'` 及 `execution_status`（若为 `busy`，写操作和命令执行会触发忙碌提醒）。
+1. 先调用 `machine.get` 确认目标测试机 `agent_status == 'online'` 及 `execution_status`（若为 `busy`，写操作和命令执行会触发忙碌提醒）；**若目标测试机仍存在于机器池中但处于关机态（`hci_power_state == 'stopped'`、未销毁），请直接调用 `machine.diagnostic_acquire(machine_code=...)`（或 `machine.power_on`）开启测试机并等待上线进入维护模式排查，严禁另行克隆新机**。
 2. **定位文件**：已知大致目录用 `machine.file_list`；需在深层目录中找特定日志/报告时直接用 `machine.file_glob`（如 `pattern="**/*.log"`，按最新修改优先返回）；
 3. **检索与读日志/配置**：先用 `machine.file_grep` 在文件或目录中按关键词/正则定位报错行号与上下文，再按需用 `machine.file_read`（大日志文件传 `tail_lines=200` 或按命中行号 `offset_line`/`limit_lines` 精读），避免拉取整份大日志撑爆上下文；
 4. **界面现场排查**：桌面 UI 卡死或疑似弹窗阻塞时，直接调用 `machine.screenshot` 采集当前屏幕截图并结合视觉分析；
@@ -334,9 +334,10 @@ const BUILTIN_REF_EXECUTION: &str = r#"# 测试执行与失败归因闭环
    - 若工具输出超长自动落盘为 `attachment_id`，优先用 `query_attachment_json`（JSON 过滤/分组/抽字段）或 `grep_attachment` 检索，历史附件可用 `list_attachments` 找回；
    - 必要时联动 `machine.file_glob` / `machine.file_grep` / `machine.file_read` / `machine.screenshot` 查看测试机现场。
 2. **排障机占用、温热复用、释放占用规范 + 项目目录与前置环境 setup 核查 + 驱动框架复现规范（严禁回退为 `pytest`）**：
-   - **获取并占用排障机**：不要直接对正在调度池中的机器下手，统一先调用 `machine.diagnostic_acquire(task_id=...)`（必要时可传 `machine_code` / `vm_template_id` / `ttl_minutes`）：
-     - 优先复用原任务可用机器，或复用已释放占用、正处于回收倒计时中的同模板温热排障克隆机（复用后自动绑定本 AI 会话占用并取消其回收倒计时）；
-     - 若原机器已销毁/离线、忙碌或正被另一 AI 会话占用，会自动按任务/任务模板对应的超融合模板机克隆 1 台排障机（**不受模板最大克隆数上限影响，仍严格受超融合资源墙影响**，上线自动进维护模式并归属本 AI 会话占用；占用期间不触发销毁倒计时；若还在克隆中可用 `machine.diagnostic_status(operation_id=...)` 轮询）；
+   - **获取并占用排障机（未销毁关机机优先唤醒，绝不盲目克隆）**：不要直接对正在调度池中的机器下手，统一先调用 `machine.diagnostic_acquire(task_id=...)`（必要时可传 `machine_code` / `vm_template_id` / `ttl_minutes`）：
+     - ① 优先复用原任务在线机器，或复用已释放占用、正处于回收倒计时中的同模板温热排障克隆机（复用后自动绑定本 AI 会话占用并取消其回收倒计时）；
+     - ② **若原任务测试机或已有排障机只是关闭/休眠（`hci_power_state="stopped"`、`exists_in_pool=true` / `can_power_on=true`）但尚未销毁，必须开启该测试机进入维护模式后排查，而不是克隆新机**（`machine.diagnostic_acquire` 会自动预登记本 AI 会话占用并开机唤醒，返回 `booted_existing` 或 `booting_in_progress`；若返回 `booting_in_progress`，调用 `machine.diagnostic_status(machine_code=...)` 轮询等待 `ready_for_diagnostics=true` 即可，切勿绕过另行克隆）；
+     - ③ 仅当原机器确实已销毁、离线不可唤醒、忙碌或正被另一 AI 会话占用时，才按任务/任务模板对应的超融合模板机克隆 1 台排障机（**不受模板最大克隆数上限影响，仍严格受超融合资源墙影响**，上线自动进维护模式并归属本 AI 会话占用；占用期间不触发销毁倒计时；若还在克隆中可用 `machine.diagnostic_status(operation_id=...)` 轮询）；
    - **进入任务对应项目目录**：先核对 `execution_pipeline.effective_cwd_relative`（对应测试机 PZAgent workspace 下的 `<workspace_subdir>/<framework_workdir>`）：
      - 若原机器已存在该项目目录，直接 `machine.terminal_open(machine_code, shell=..., cwd=effective_cwd_relative)` 进入；
      - 若新克隆的排障机上尚无 `<workspace_subdir>`，先打开终端在 workspace 根目录执行 `git clone <repository> <workspace_subdir>` 并 `git checkout <branch>`，再 `cd` 进入 `effective_cwd_relative`；严禁在 workspace 根目录或临时目录直接跑用例；
@@ -433,7 +434,7 @@ const BUILTIN_CASE_DEBUG_SKILL_MD: &str = r#"# 用例现场恢复与智能断点
 ### 第 1 步：读懂任务运行方式、已有报告与报错精确定位
 1. 调用 `execution.get(task_id)` 完整阅读 `execution_pipeline`（驱动框架 `driver_framework`、项目目录 `effective_cwd_relative`、前置 `setup`、运行命令 `run.command_by_os`、`run.framework_params`、报告链接 `result_url`）。
 2. 调用 `execution.cases` / `execution.logs` 拿到报错用例的 `case_key`、完整堆栈、**报错文件路径与精确行号 `L`**。
-3. 调用 `machine.diagnostic_acquire(task_id=...)` 获取并占用排障机（优先复用原机或温热排障克隆机）。
+3. 调用 `machine.diagnostic_acquire(task_id=...)` 获取并占用排障机（优先复用在线原机或温热克隆机；**若原机/已有克隆机仅关机休眠但尚未销毁，会自动开机唤醒并进入维护模式排查，严禁直接克隆新机**；若返回 `booting_in_progress` 则轮询 `machine.diagnostic_status(machine_code=...)` 等待就绪）。
 4. 在 `effective_cwd_relative` 打开持久化交互终端（`machine.terminal_open`），先理解 `execution_pipeline.setup` 并核查排障机现场（缺则补齐、有则复用/激活），再用 `git status` 记录代码基线。
 5. 用 `machine.file_read` 精读报错文件 `L` 行上下 40~80 行及被调用的封装/Fixture，明确 `L-1` 执行后的预期状态与 `L` 的精确动作。
 
